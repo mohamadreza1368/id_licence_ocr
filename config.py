@@ -9,6 +9,8 @@ CHECKPOINTS_DIR = os.path.join(BASE_DIR, "checkpoints")
 
 TRAIN_LABEL_FILE = os.path.join(DATA_DIR, "train.txt")
 VAL_LABEL_FILE = os.path.join(DATA_DIR, "val.txt")
+REAL_VAL_FILE = os.path.join(DATA_DIR, "real_val.txt")
+REAL_VAL_INTERVAL = 10
 
 # Image settings for OCR recognizer
 IMG_HEIGHT = 32

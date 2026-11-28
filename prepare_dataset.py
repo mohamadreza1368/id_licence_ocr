@@ -265,8 +265,16 @@ def find_matched_image(j_path: str, data: dict, images_lookup: dict, images_dir:
 
     return None
 
-def crop_fields_from_dataset(data_dir: str = None, labels_dir: str = None, images_dir: str = None, val_split: float = 0.15):
-    os.makedirs(config.CROPS_DIR, exist_ok=True)
+def crop_fields_from_dataset(
+    data_dir: str = None,
+    labels_dir: str = None,
+    images_dir: str = None,
+    val_split: float = 0.15,
+    output_label_file: str = None,
+    crops_subdir: str = None
+):
+    target_crops_dir = os.path.join(config.DATA_DIR, crops_subdir) if crops_subdir else config.CROPS_DIR
+    os.makedirs(target_crops_dir, exist_ok=True)
     os.makedirs(config.DATA_DIR, exist_ok=True)
 
     labels_dir, images_dir = resolve_dataset_paths(data_dir, labels_dir, images_dir)
@@ -391,8 +399,9 @@ def crop_fields_from_dataset(data_dir: str = None, labels_dir: str = None, image
 
                     # Save crop
                     field_name = str(field.get("name", "field")).replace(" ", "_")
-                    crop_filename = f"crop_{crop_counter:06d}_{field_name}.png"
-                    crop_filepath = os.path.join(config.CROPS_DIR, crop_filename)
+                    prefix = "real_" if crops_subdir else ""
+                    crop_filename = f"{prefix}crop_{crop_counter:06d}_{field_name}.png"
+                    crop_filepath = os.path.join(target_crops_dir, crop_filename)
                     crop_img.save(crop_filepath)
 
                     samples.append((crop_filepath, val))
@@ -412,9 +421,19 @@ def crop_fields_from_dataset(data_dir: str = None, labels_dir: str = None, image
         print("\n[!] No text crops were generated. Please inspect the logs above.")
         return
 
-    # Shuffle and split train / val
+    # Shuffle samples
     random.seed(42)
     random.shuffle(samples)
+
+    if output_label_file:
+        output_label_file = os.path.abspath(output_label_file)
+        os.makedirs(os.path.dirname(output_label_file), exist_ok=True)
+        with open(output_label_file, "w", encoding="utf-8") as f:
+            for p, label in samples:
+                f.write(f"{p}\t{label}\n")
+        print(f"\n[+] Saved all {len(samples)} crops directly to: {output_label_file}")
+        print("=" * 65)
+        return
 
     if val_split > 0 and len(samples) > 1:
         split_idx = int(len(samples) * (1 - val_split))
@@ -443,6 +462,8 @@ if __name__ == "__main__":
     parser.add_argument("--labels_dir", type=str, default=None, help="Explicit path to labels folder")
     parser.add_argument("--images_dir", type=str, default=None, help="Explicit path to images folder")
     parser.add_argument("--val_split", type=float, default=0.15, help="Validation set ratio (default 0.15)")
+    parser.add_argument("--output_label", type=str, default=None, help="Directly save all cropped samples to this label file (e.g. data/real_val.txt)")
+    parser.add_argument("--crops_subdir", type=str, default=None, help="Subdirectory name inside data/ for saving crops (e.g. real_crops)")
     args = parser.parse_args()
 
     if not args.data_dir and not args.labels_dir:
@@ -452,5 +473,7 @@ if __name__ == "__main__":
         data_dir=args.data_dir,
         labels_dir=args.labels_dir,
         images_dir=args.images_dir,
-        val_split=args.val_split
+        val_split=args.val_split,
+        output_label_file=args.output_label,
+        crops_subdir=args.crops_subdir
     )

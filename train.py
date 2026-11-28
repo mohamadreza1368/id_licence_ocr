@@ -47,14 +47,15 @@ def compute_accuracy(preds, targets):
     char_acc = char_matches / max(total_chars, 1)
     return seq_acc, char_acc
 
-def evaluate(model, val_loader, converter, criterion, device, epoch=None, total_epochs=None):
+def evaluate(model, val_loader, converter, criterion, device, epoch=None, total_epochs=None, desc=None):
     model.eval()
     val_loss = 0.0
     all_preds = []
     all_targets = []
 
     is_tty = sys.stdout.isatty()
-    desc = f"Epoch [{epoch:02d}/{total_epochs:02d}] Evaluating" if epoch and total_epochs else "Evaluating"
+    if desc is None:
+        desc = f"Epoch [{epoch:02d}/{total_epochs:02d}] Evaluating" if epoch and total_epochs else "Evaluating"
     val_pbar = tqdm(
         val_loader,
         desc=desc,
@@ -150,7 +151,10 @@ def train(
     use_mlflow: bool = config.MLFLOW_ENABLE,
     mlflow_uri: str = config.MLFLOW_TRACKING_URI,
     experiment_name: str = config.MLFLOW_EXPERIMENT_NAME,
-    run_name: str = None
+    run_name: str = None,
+    val_interval: int = 1,
+    real_val_file: str = config.REAL_VAL_FILE,
+    real_val_interval: int = config.REAL_VAL_INTERVAL
 ):
     os.makedirs(config.CHECKPOINTS_DIR, exist_ok=True)
     device = torch.device(config.DEVICE)
@@ -194,8 +198,30 @@ def train(
         num_workers=0
     )
 
+    # Real Validation Dataset (Original Card Data for Real Benchmarking every N epochs)
+    real_val_dataset = None
+    real_val_loader = None
+    if real_val_file and os.path.exists(real_val_file):
+        real_val_dataset = PersianOCRDataset(real_val_file, is_train=False)
+        if len(real_val_dataset) > 0:
+            real_val_loader = DataLoader(
+                real_val_dataset,
+                batch_size=batch_size,
+                shuffle=False,
+                collate_fn=collate,
+                num_workers=0
+            )
+            print(f"[+] Real Validation Benchmark: Loaded {len(real_val_dataset):,} real samples from '{os.path.basename(real_val_file)}'")
+            print(f"    --> Real validation benchmark will execute every {real_val_interval} epochs to re-evaluate weights.")
+    else:
+        if real_val_file:
+            print(f"[*] Note: Real validation file not found at '{real_val_file}'.")
+            print(f"    To run real validation every {real_val_interval} epochs, prepare '{real_val_file}' or pass --real_val_file.")
+
     print(f"[*] Total Train Samples: {len(train_dataset):,} ({len(train_loader)} batches)")
     print(f"[*] Total Val Samples  : {len(val_dataset):,} ({len(val_loader)} batches)")
+    if real_val_dataset:
+        print(f"[*] Total Real Val     : {len(real_val_dataset):,} samples (Benchmark interval: every {real_val_interval} epochs)")
     print(f"[*] Vocabulary Size    : {converter.num_classes} characters (including CTC blank)")
 
     # Initialize model
@@ -234,6 +260,8 @@ def train(
                     "vocab_size": converter.num_classes,
                     "train_samples": len(train_dataset),
                     "val_samples": len(val_dataset),
+                    "real_val_samples": len(real_val_dataset) if real_val_dataset else 0,
+                    "real_val_interval": real_val_interval,
                     "optimizer": "AdamW",
                     "scheduler": "CosineAnnealingLR"
                 })
@@ -242,7 +270,12 @@ def train(
 
     best_val_acc = 0.0
     best_char_acc = 0.0
+    best_real_acc = 0.0
+    best_real_char_acc = 0.0
+
     best_model_path = os.path.join(config.CHECKPOINTS_DIR, "best_mobile_ocr.pth")
+    best_real_model_path = os.path.join(config.CHECKPOINTS_DIR, "best_real_ocr.pth")
+    best_synth_model_path = os.path.join(config.CHECKPOINTS_DIR, "best_synthetic_ocr.pth")
     last_sample_preds = []
     last_sample_gts = []
 
@@ -258,7 +291,6 @@ def train(
         current_lr = optimizer.param_groups[0]["lr"]
 
         is_tty = sys.stdout.isatty()
-        # Rich interactive progress bar for training
         train_pbar = tqdm(
             train_loader,
             desc=f"Epoch [{epoch:02d}/{epochs:02d}] Training",
@@ -286,7 +318,6 @@ def train(
             train_loss += loss.item()
             running_avg = train_loss / (batch_idx + 1)
 
-            # Update live metrics on the progress bar
             train_pbar.set_postfix({
                 "loss": f"{loss.item():.4f}",
                 "avg_loss": f"{running_avg:.4f}",
@@ -295,81 +326,163 @@ def train(
 
         scheduler.step()
         train_loss = train_loss / max(len(train_loader), 1)
-
-        # Evaluation phase with progress bar
-        val_loss, seq_acc, char_acc, sample_preds, sample_gts = evaluate(
-            model=model,
-            val_loader=val_loader,
-            converter=converter,
-            criterion=criterion,
-            device=device,
-            epoch=epoch,
-            total_epochs=epochs
-        )
-        last_sample_preds = sample_preds
-        last_sample_gts = sample_gts
         elapsed = time.time() - epoch_start
 
-        # Print structured Epoch Summary
-        print(f"\n>> Epoch [{epoch:02d}/{epochs:02d}] Summary ({elapsed:.1f}s):")
-        print(f"   Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f}")
-        print(f"   Seq Accuracy (Exact Match): {seq_acc * 100:.2f}% | Char Accuracy: {char_acc * 100:.2f}%")
+        # Check if regular synthetic validation should run
+        should_run_synth_val = (val_loader is not None) and (epoch % val_interval == 0 or epoch == epochs)
+        val_loss, seq_acc, char_acc = 0.0, 0.0, 0.0
+        sample_preds, sample_gts = [], []
 
-        # Show sample prediction vs ground truth
-        if len(sample_preds) > 0 and (epoch % 2 == 0 or epoch == 1 or epoch == epochs):
-            print("   Sample Outputs:")
+        if should_run_synth_val:
+            val_loss, seq_acc, char_acc, sample_preds, sample_gts = evaluate(
+                model=model,
+                val_loader=val_loader,
+                converter=converter,
+                criterion=criterion,
+                device=device,
+                epoch=epoch,
+                total_epochs=epochs
+            )
+            last_sample_preds = sample_preds
+            last_sample_gts = sample_gts
+
+        # Print structured Epoch Summary
+        synth_val_info = f" | Synth Val Loss: {val_loss:.4f} | Synth Seq Acc: {seq_acc * 100:.2f}%" if should_run_synth_val else ""
+        print(f"\n>> Epoch [{epoch:02d}/{epochs:02d}] Summary ({elapsed:.1f}s): Train Loss: {train_loss:.4f}{synth_val_info}")
+
+        # Show sample prediction vs ground truth for synthetic val
+        if should_run_synth_val and len(sample_preds) > 0 and (epoch % 2 == 0 or epoch == 1 or epoch == epochs):
+            print("   Sample Synthetic Outputs:")
             for s_idx in range(min(3, len(sample_preds))):
                 matched_tag = "[MATCH]" if sample_gts[s_idx] == sample_preds[s_idx] else "[DIFF]"
                 print(f"     #{s_idx + 1} {matched_tag} GT: '{sample_gts[s_idx]}' | Pred: '{sample_preds[s_idx]}'")
 
-        # MLflow epoch metrics logging
+        # MLflow regular epoch metrics logging
         if mlflow_module:
             try:
-                mlflow_module.log_metrics({
+                metrics_dict = {
                     "train_loss": train_loss,
-                    "val_loss": val_loss,
-                    "val_seq_acc": seq_acc,
-                    "val_char_acc": char_acc,
                     "learning_rate": current_lr,
                     "epoch_duration_sec": elapsed
-                }, step=epoch)
+                }
+                if should_run_synth_val:
+                    metrics_dict.update({
+                        "val_loss": val_loss,
+                        "val_seq_acc": seq_acc,
+                        "val_char_acc": char_acc
+                    })
+                mlflow_module.log_metrics(metrics_dict, step=epoch)
             except Exception as e:
                 print(f"[!] Warning: Failed to log epoch {epoch} to MLflow: {e}")
 
-        # Save best model
-        if seq_acc >= best_val_acc:
+        # Save synthetic checkpoint if real_val_loader is not active
+        if should_run_synth_val and seq_acc >= best_val_acc:
             best_val_acc = seq_acc
             best_char_acc = char_acc
+            save_path = best_synth_model_path if real_val_loader else best_model_path
             torch.save({
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'val_acc': seq_acc,
                 'char_acc': char_acc,
-                'vocab': converter.character
-            }, best_model_path)
-            print(f"   --> [NEW BEST] Checkpoint saved: {best_model_path} (Acc: {best_val_acc * 100:.2f}%)")
+                'vocab': converter.character,
+                'is_synthetic': True
+            }, save_path)
+            if not real_val_loader:
+                print(f"   --> [NEW BEST] Checkpoint saved: {save_path} (Acc: {best_val_acc * 100:.2f}%)")
+
+        # ======================================================================
+        # Real Data Validation Benchmark (Runs every real_val_interval epochs)
+        # ======================================================================
+        should_run_real_val = (real_val_loader is not None) and (epoch % real_val_interval == 0 or epoch == epochs)
+        if should_run_real_val:
+            print("\n" + "=" * 70)
+            print(f"  [★] REAL DATA VALIDATION BENCHMARK (ارزیابی داده‌های واقعی) - Epoch [{epoch:02d}/{epochs:02d}]")
+            print("=" * 70)
+
+            real_loss, real_seq_acc, real_char_acc, real_preds, real_gts = evaluate(
+                model=model,
+                val_loader=real_val_loader,
+                converter=converter,
+                criterion=criterion,
+                device=device,
+                epoch=epoch,
+                total_epochs=epochs,
+                desc=f"Epoch [{epoch:02d}/{epochs:02d}] Real Validation"
+            )
+
+            print(f"   Real Samples Evaluated : {len(real_val_dataset):,}")
+            print(f"   Real CTC Loss          : {real_loss:.4f}")
+            print(f"   Real Seq Accuracy (Exact Match): {real_seq_acc * 100:.2f}% (Previous Best: {best_real_acc * 100:.2f}%)")
+            print(f"   Real Character Accuracy        : {real_char_acc * 100:.2f}%")
+            print("   " + "-" * 66)
+            print("   Real Data Predictions Inspection (نمونه مقایسه خروجی روی کارت‌های واقعی):")
+            for r_idx in range(min(5, len(real_preds))):
+                matched_tag = "[MATCH]" if real_gts[r_idx] == real_preds[r_idx] else "[DIFF] "
+                print(f"     #{r_idx + 1:02d} {matched_tag} GT: '{real_gts[r_idx]}' | Pred: '{real_preds[r_idx]}'")
+            print("=" * 70)
+
+            # Re-evaluate weights on real data!
+            is_improved = (real_seq_acc > best_real_acc) or (real_seq_acc == best_real_acc and real_char_acc >= best_real_char_acc)
+            if is_improved or best_real_acc == 0.0:
+                best_real_acc = real_seq_acc
+                best_real_char_acc = real_char_acc
+                real_ckpt_data = {
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'real_acc': real_seq_acc,
+                    'real_char_acc': real_char_acc,
+                    'vocab': converter.character,
+                    'is_real_benchmark': True
+                }
+                torch.save(real_ckpt_data, best_model_path)
+                torch.save(real_ckpt_data, best_real_model_path)
+                print(f"\n   >>> [★ NEW BEST REAL CHECKPOINT SAVED ★] -> {best_model_path}")
+                print(f"       Exact Sequence Match on REAL cards: {best_real_acc * 100:.2f}%")
+                print(f"       Character Accuracy on REAL cards   : {best_real_char_acc * 100:.2f}%\n")
+
+            if mlflow_module:
+                try:
+                    mlflow_module.log_metrics({
+                        "real_val_loss": real_loss,
+                        "real_val_seq_acc": real_seq_acc,
+                        "real_val_char_acc": real_char_acc
+                    }, step=epoch)
+                except Exception as e:
+                    print(f"[!] Warning: Failed to log real validation metrics to MLflow: {e}")
 
         print("-" * 70)
 
     print("\n" + "=" * 70)
     print("  Training Completed Successfully!")
-    print(f"  - Best Validation Sequence Accuracy : {best_val_acc * 100:.2f}%")
-    print(f"  - Best Validation Character Accuracy: {best_char_acc * 100:.2f}%")
+    if real_val_dataset:
+        print(f"  - Best REAL Card Sequence Accuracy    : {best_real_acc * 100:.2f}%")
+        print(f"  - Best REAL Card Character Accuracy   : {best_real_char_acc * 100:.2f}%")
+    print(f"  - Best Synthetic Sequence Accuracy   : {best_val_acc * 100:.2f}%")
+    print(f"  - Best Synthetic Character Accuracy  : {best_char_acc * 100:.2f}%")
+    print(f"  - Deployed Checkpoint Path           : {best_model_path}")
     print("=" * 70)
 
     # Post-training MLflow artifact logging and export
     if mlflow_module:
         try:
             print("\n[*] Uploading artifacts and model files to MLflow server...")
-            mlflow_module.log_metrics({
+            final_metrics = {
                 "best_val_seq_acc": best_val_acc,
                 "best_val_char_acc": best_char_acc
-            })
+            }
+            if real_val_dataset:
+                final_metrics["best_real_seq_acc"] = best_real_acc
+                final_metrics["best_real_char_acc"] = best_real_char_acc
+            mlflow_module.log_metrics(final_metrics)
 
             # 1. Log checkpoint
             if os.path.exists(best_model_path):
                 mlflow_module.log_artifact(best_model_path, artifact_path="checkpoints")
+            if os.path.exists(best_real_model_path):
+                mlflow_module.log_artifact(best_real_model_path, artifact_path="checkpoints")
 
             # 2. Export and log mobile models
             try:
@@ -415,6 +528,9 @@ if __name__ == "__main__":
     parser.add_argument("--experiment_name", type=str, default=config.MLFLOW_EXPERIMENT_NAME, help="MLflow experiment name")
     parser.add_argument("--run_name", type=str, default=None, help="MLflow run name (optional)")
     parser.add_argument("--no_mlflow", action="store_true", help="Disable MLflow logging")
+    parser.add_argument("--val_interval", type=int, default=1, help="Interval in epochs for synthetic validation (default: 1)")
+    parser.add_argument("--real_val_file", type=str, default=config.REAL_VAL_FILE, help="Path to real validation data file (default: data/real_val.txt)")
+    parser.add_argument("--real_val_interval", type=int, default=config.REAL_VAL_INTERVAL, help="Interval in epochs for real data benchmark (default: 10)")
     args = parser.parse_args()
 
     train(
@@ -424,5 +540,8 @@ if __name__ == "__main__":
         use_mlflow=not args.no_mlflow,
         mlflow_uri=args.mlflow_uri,
         experiment_name=args.experiment_name,
-        run_name=args.run_name
+        run_name=args.run_name,
+        val_interval=args.val_interval,
+        real_val_file=args.real_val_file,
+        real_val_interval=args.real_val_interval
     )
