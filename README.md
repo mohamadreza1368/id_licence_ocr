@@ -50,6 +50,7 @@
 | :--- | :--- |
 | [pipeline.py](file:///d:/projects/ocr_id/pipeline.py) | **خط‌لوله نهایی End-to-End:** دریافت عکس خام موبایل، دتکشن فیلدها، کراپ، OCR و اعتبارسنجی کد ملی |
 | [prepare_detector_data.py](file:///d:/projects/ocr_id/prepare_detector_data.py) | تبدیل دیتای JSON و تصاویر به ساختار دتکشن YOLO (`detector_data/dataset.yaml`) |
+| [prepare_real_data.py](file:///d:/projects/ocr_id/prepare_real_data.py) | **برش خودکار داده‌های واقعی با YOLO:** استخراج خودکار فیلدها و تطبیق با کلیدهای متنی فارسی بدون نیاز به Bounding Box |
 | [train_detector.py](file:///d:/projects/ocr_id/train_detector.py) | آموزش دیتکتور سبک YOLO-Nano و ذخیره `checkpoints/best_field_detector.pt` و خروجی ONNX |
 | [prepare_dataset.py](file:///d:/projects/ocr_id/prepare_dataset.py) | برش فیلدهای متنی و آماده‌سازی فایل‌های آموزش OCR (`data/train.txt` و `data/val.txt`) |
 | [model.py](file:///d:/projects/ocr_id/model.py) | معماری سبک شبکه `MobileOCRNet` (~۴ مگابایت) |
@@ -93,10 +94,18 @@ python prepare_dataset.py --data_dir "مسیر_پوشه_دیتای_شما"
 ```
 * این اسکریپت تمام فیلدها را برش داده، داخل `data/crops/` ذخیره می‌کند و فایل‌های `data/train.txt` و `data/val.txt` را با لیبل متنی (`value`) ایجاد می‌نماید.
 
-#### ۲. اجرای آموزش مدل OCR با لاگ در MLflow:
+#### ۲. آماده‌سازی خودکار داده‌های واقعی فاقد Bounding Box (با YOLO):
+اگر کارت‌های واقعی دارید که فقط عکس کامل و متن کلیدها (مثل `"نام": "محمدصدیق"`, `"شماره ملی": "..."`) را دارند و فاقد مختصات جعبه هستند:
 ```bash
-python train.py --epochs 30 --batch_size 32
+python prepare_real_data.py --data_dir "مسیر_پوشه_کارت‌های_واقعی" --output_label data/real_val.txt
 ```
+* این دستور به صورت کاملاً خودکار با مدل YOLO فیلدها را روی عکس واقعی پیدا کرده، کراپ می‌کند و با کلیدهای متنی فارسی جفت کرده و فایل `data/real_val.txt` را می‌سازد.
+
+#### ۳. اجرای آموزش مدل OCR و ارزیابی هر ۱۰ اپاک روی کارت‌های واقعی:
+```bash
+python train.py --epochs 50 --batch_size 32 --real_val_interval 10 --real_val_file data/real_val.txt
+```
+* **ویژگی کلیدی:** هر ۱۰ اپاک بنچمارک روی کارت‌های واقعی اجرا می‌شود و بهترین وزن‌ها فقط در صورت بهبود دقت روی داده‌های واقعی ذخیره می‌گردند.
 * به صورت پیش‌فرض تمام لاگ‌ها، پارامترها و متریک‌ها به سرور MLflow ارسال می‌شود:
   * **آدرس سرور MLflow:** `http://172.16.101.42:8082`
   * **نام اکسپریمنت:** `iranian_id_card_ocr`
