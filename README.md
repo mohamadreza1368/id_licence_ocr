@@ -151,12 +151,12 @@ VLLM_BASE_URL=http://host.docker.internal:8005/v1
 
 هر دو لایه‌ی شبکه‌ی build پیش‌فرض روی میرورهای داخلی IME هستند:
 
-- **ایمیج پایه:** `dockerhub.ime.co.ir/library/python:3.12-slim` (host-based)
+- **ایمیج پایه:** `dockerhub.ime.co.ir/library/python:3.12-slim-bookworm` (host-based)
   - ⚠️ در شبکه‌های مختلف ممکن است DNS مقدار پیش‌فرض را حل نکند (split-horizon).
     روی سرور مقصد `python3 scripts/probe_base_registry.py` را اجرا کنید تا
     registry host-based سالمِ همان شبکه پیدا شود، و در `.env` سرور بگذارید:
     `REGISTRY_PREFIX=<هاست-سالم>/`
-    (همچنین `APT_MIRROR=` و `PIP_INDEX_URL=` در صورت لزوم.)
+    (همچنین `DEBIAN_MIRROR=` و `PIP_INDEX_URL=` در صورت لزوم.)
   - build-arg ‏`REGISTRY_PREFIX`؛ جایگزین تست‌شده: `registry.ime.co.ir/`.
     در شبکه‌ی باز خالی کنید.
   - ⚠️ مسیرهای path-mounted ‏Nexus مثل `repo.ime.co.ir/repository/<name>/...`
@@ -165,9 +165,9 @@ VLLM_BASE_URL=http://host.docker.internal:8005/v1
   - directive ‏`#syntax` عمداً حذف شده تا BuildKit برای frontend سراغ docker.io نرود
     (منبع تایم‌اوت‌های `registry-1.docker.io`).
 - **APT (داخل ایمیج دبیان):** `https://linux.repo.ime.co.ir/repository/debian`
-  (build-arg ‏`APT_MIRROR`)
-- **pip:** `https://pypi.repo.ime.co.ir/repository/pypi-group/simple`
-  (build-arg ‏`PIP_INDEX_URL`)
+  (build-arg ‏`DEBIAN_MIRROR`)
+- **pip:** `https://pypi.repo.ime.co.ir/repository/pypi-group/simple/`
+  (build-argهای ‏`PIP_INDEX_URL` و `PIP_TRUSTED_HOST`)
 
 علاوه بر آن، در `%APPDATA%\pip\pip.ini` و `registry-mirrors` داکر
 (`https://dockerhub.ime.co.ir`) روی این ماشین پیکربندی و تست شده است.

@@ -1,37 +1,70 @@
-# پیشوند رجیستری ایمیج پایه — host-based (ریشه‌ی /v2) تا با گرامر FROM داکر سازگار باشد.
-# نکته: مسیرهای path-mounted Nexus (repo.ime.co.ir/repository/<name>/...) با FROM کار
-# نمی‌کنند چون داکر /v2 را مستقیم بعد از host می‌گذارد؛ حتماً از endpoint host-based استفاده کنید.
-# پیش‌فرض: dockerhub.ime.co.ir — شبکه‌ی باز؟ خالی کنید:  --build-arg REGISTRY_PREFIX=
+# ایمیج پایه از آینه‌ی داخلی DockerHub (نسخه‌ی Bookworm برای سازگاری با مخزن Debian)
 ARG REGISTRY_PREFIX=dockerhub.ime.co.ir/
-FROM ${REGISTRY_PREFIX}library/python:3.12-slim
+ARG PYTHON_TAG=3.12-slim-bookworm
+FROM ${REGISTRY_PREFIX}library/python:${PYTHON_TAG}
 
-# آینه‌ی APT دبیان (پیش‌فرض: Nexus داخلی IME)
-# برای بازگشت به مخزن پیش‌فرض دبیان: --build-arg APT_MIRROR=
-ARG APT_MIRROR=https://linux.repo.ime.co.ir/repository/debian
-
-# libglib برای opencv-headless؛ کش apt بعد از نصب پاک می‌شود
-RUN if [ -n "$APT_MIRROR" ]; then \
-      . /etc/os-release && \
-      rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources && \
-      printf 'deb %s %s main\n' "$APT_MIRROR" "$VERSION_CODENAME" \
-        > /etc/apt/sources.list; \
-    fi \
- && (apt-get update -o APT::Update::Error-Mode=any || { echo "--- /etc/resolv.conf ---"; cat /etc/resolv.conf; exit 1; }) \
- && (apt-get install -y --no-install-recommends libglib2.0-0 || apt-get install -y --no-install-recommends libglib2.0-0t64) \
- && rm -rf /var/lib/apt/lists/*
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=180 \
+    PIP_RETRIES=5
 
 WORKDIR /app
 
-# آینه‌ی pip پیش‌فرض: Nexus داخلی IME (برای شبکه‌های بسته به PyPI)
-# برای بازگشت به PyPI رسمی: --build-arg PIP_INDEX_URL=https://pypi.org/simple
-ARG PIP_INDEX_URL=https://pypi.repo.ime.co.ir/repository/pypi-group/simple
-COPY requirements-docker.txt .
-RUN pip install --no-cache-dir -i "$PIP_INDEX_URL" -r requirements-docker.txt
+# آینه‌های داخلی Debian و PyPI (برای شبکه‌ی باز هر کدام را خالی بگذارید)
+ARG DEBIAN_MIRROR="https://linux.repo.ime.co.ir/repository/debian"
+ARG PIP_INDEX_URL="https://pypi.repo.ime.co.ir/repository/pypi-group/simple/"
+ARG PIP_TRUSTED_HOST="pypi.repo.ime.co.ir"
 
+# ۱) تنظیم APT روی آینه‌ی داخلی Debian (همراه با دورزدن بررسی SSL برای CA داخلی) و نصب libglib برای opencv-headless
+RUN set -ex; \
+    if [ -n "$DEBIAN_MIRROR" ]; then \
+        echo 'Acquire::https::Verify-Peer "false";' > /etc/apt/apt.conf.d/99insecure; \
+        echo 'Acquire::https::Verify-Host "false";' >> /etc/apt/apt.conf.d/99insecure; \
+        if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+            sed -i "s|http://deb.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+            sed -i "s|https://deb.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+            sed -i "s|http://security.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+            sed -i "s|https://security.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+            sed -i "s|http://deb.debian.org/debian|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+            sed -i "s|https://deb.debian.org/debian|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+        fi; \
+        if [ -f /etc/apt/sources.list ]; then \
+            sed -i "s|http://deb.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list; \
+            sed -i "s|https://deb.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list; \
+            sed -i "s|http://security.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list; \
+            sed -i "s|https://security.debian.org/debian-security|${DEBIAN_MIRROR}|g" /etc/apt/sources.list; \
+            sed -i "s|http://deb.debian.org/debian|${DEBIAN_MIRROR}|g" /etc/apt/sources.list; \
+            sed -i "s|https://deb.debian.org/debian|${DEBIAN_MIRROR}|g" /etc/apt/sources.list; \
+        fi; \
+    fi; \
+    apt-get update && (apt-get install -y --no-install-recommends \
+        libglib2.0-0 \
+        curl \
+        ca-certificates \
+        || apt-get install -y --no-install-recommends \
+        libglib2.0-0t64 \
+        curl \
+        ca-certificates) \
+    && rm -rf /var/lib/apt/lists/*
+
+# ۲) نصب وابستگی‌های پایتون (با پشتیبانی از آینه‌ی PyPI داخلی و trusted-host)
+COPY requirements-docker.txt .
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+        pip install --no-cache-dir --default-timeout=180 --retries=5 \
+            --index-url "$PIP_INDEX_URL" --trusted-host "$PIP_TRUSTED_HOST" \
+            -r requirements-docker.txt; \
+    else \
+        pip install --no-cache-dir --default-timeout=180 --retries=5 \
+            -r requirements-docker.txt; \
+    fi
+
+# ۳) کپی کد برنامه
 COPY src ./src
 COPY cli.py .
 
-# کاربر غیرroot (least privilege)؛ داده‌ها از طریق volume بیرون از کانتینرند
+# ۴) کاربر غیرroot (least privilege)؛ داده‌ها از طریق volume بیرون از کانتینرند
 RUN useradd --create-home --uid 10001 appuser \
  && mkdir -p /app/data \
  && chown -R appuser:appuser /app
@@ -42,6 +75,6 @@ ENV DATA_DIR=/app/data
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"
+  CMD curl -f http://127.0.0.1:8080/health || exit 1
 
 CMD ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8080"]
