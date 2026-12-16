@@ -2,6 +2,7 @@ services:
   id-ocr-api:
     build:
       context: .
+      network: host
       # ایمیج پایه از registry host-based داخلی و pip از Nexus داخلی —
       # هر دو پیش‌فرض داخل Dockerfile هستند و از .env قابل override اند:
       #   REGISTRY_PREFIX=dockerhub.ime.co.ir/

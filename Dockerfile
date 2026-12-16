@@ -18,7 +18,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
         > /etc/apt/sources.list; \
     fi \
  && apt-get update \
- && apt-get install -y --no-install-recommends libglib2.0-0 \
+ && (apt-get install -y --no-install-recommends libglib2.0-0 || apt-get install -y --no-install-recommends libglib2.0-0t64) \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
