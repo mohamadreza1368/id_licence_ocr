@@ -1,0 +1,32 @@
+services:
+  id-ocr-api:
+    build:
+      context: .
+      # ایمیج پایه از registry host-based داخلی و pip از Nexus داخلی —
+      # هر دو پیش‌فرض داخل Dockerfile هستند و از .env قابل override اند:
+      #   REGISTRY_PREFIX=dockerhub.ime.co.ir/
+      #   APT_MIRROR=https://linux.repo.ime.co.ir/repository/debian
+      #   PIP_INDEX_URL=https://pypi.repo.ime.co.ir/repository/pypi-group/simple
+      # در سروری که DNS مقدار پیش‌فرض را حل نمی‌کند، از
+      # scripts/probe_base_registry.py هاست سالم را پیدا و در .env بگذارید.
+      # شبکه‌ی باز؟ REGISTRY_PREFIX= و APT_MIRROR= و PIP_INDEX_URL=https://pypi.org/simple
+      args:
+        REGISTRY_PREFIX: ${REGISTRY_PREFIX-dockerhub.ime.co.ir/}
+        APT_MIRROR: ${APT_MIRROR-https://linux.repo.ime.co.ir/repository/debian}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.repo.ime.co.ir/repository/pypi-group/simple}
+    image: national-id-ocr:latest
+    container_name: national-id-ocr
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      # همه‌ی داده‌ها روی هاست می‌مانند و داخل volume هستند
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data        # images/ outputs/ inputs/ app.db — همه بیرون از داکر
+    # اگر vLLM روی خودِ همین ماشین (خارج از داکر) اجراست، در .env به‌جای localhost
+    # از host.docker.internal استفاده کنید: VLLM_BASE_URL=http://host.docker.internal:8005/v1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
