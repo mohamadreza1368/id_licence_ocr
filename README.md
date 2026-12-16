@@ -19,6 +19,7 @@ vLLM با API سازگار OpenAI می‌فرستد و خروجی را **دقی�
 
 ```
 national_id_ocr/
+├── run.py               # نقطه‌ی ورود اجرای سرور API و داشبورد
 ├── cli.py               # رابط خط فرمان (وب‌کم / تصویر / ویدیو)
 ├── requirements.txt
 ├── .env.example         # کپی کنید به .env و مقادیر را تنظیم کنید
@@ -52,17 +53,30 @@ national_id_ocr/
 
 ```bash
 cd national_id_ocr
-python -m venv .venv
-.venv\Scripts\activate        # ویندوز  (Linux/Mac: source .venv/bin/activate)
+python3 -m venv .venv
+source .venv/bin/activate     # لینوکس/مک  (ویندوز: .venv\Scripts\activate)
 pip install -r requirements.txt
-copy .env.example .env        # سپس آدرس و مدل vLLM خود را تنظیم کنید
+cp .env.example .env          # سپس آدرس و مدل vLLM خود را تنظیم کنید
 ```
+
+اگر دسترسی مستقیم به PyPI محدود است، با آینه‌ی داخلی نصب کنید:
+
+```bash
+pip install --default-timeout=180 --retries=5 \
+  -i https://pypi.repo.ime.co.ir/repository/pypi-group/simple/ \
+  --trusted-host pypi.repo.ime.co.ir \
+  -r requirements.txt
+```
+
+> روی سرور لینوکس بدون محیط گرافیکی، اگر هنگام `import cv2` خطای `libgthread-2.0.so.0` گرفتید، `libglib2.0-0` (یا در دبیان/اوبونتو جدید `libglib2.0-0t64`) را نصب کنید یا از `opencv-python-headless` استفاده کنید.
 
 نمونه‌ی `.env`:
 
 ```
 VLLM_BASE_URL=http://localhost:8000/v1
 VLLM_MODEL=Qwen/Qwen2.5-VL-7B-Instruct
+HOST=0.0.0.0
+PORT=8080
 ```
 
 ## استفاده از CLI
@@ -82,10 +96,22 @@ python cli.py --video card.mp4
 python cli.py --video card.mp4 --every 2 --max-frames 10
 ```
 
-## استفاده به‌صورت API
+## استفاده به‌صورت API و داشبورد
 
 ```bash
+python run.py
+# یا مستقیماً با uvicorn:
 uvicorn src.api:app --host 0.0.0.0 --port 8080
+```
+
+سرویس روی پورت `8080` (قابل تنظیم با `HOST`/`PORT` در `.env`) بالا می‌آید:
+- مستندات زنده‌ی API: `http://localhost:8080/docs`
+- داشبورد گزارش: `http://localhost:8080/dashboard`
+
+برای اجرا در پس‌زمینه روی سرور لینوکس:
+
+```bash
+nohup .venv/bin/python run.py > app.log 2>&1 &
 ```
 
 سپس:
@@ -110,21 +136,9 @@ curl http://localhost:8080/outputs/card
 پاسخ هر `/extract` شامل `image` (مسیر ذخیره‌شده)، `output` (مسیر JSON)،
 `card` (همان JSON شش‌فیلدی) و `elapsed_ms` (زمان پردازش) است.
 
-## داکر (API + داشبورد)
+### مسیر ذخیره‌ی داده‌ها
 
-```bash
-cd national_id_ocr
-docker compose up --build -d     # ساخت و اجرا
-docker compose logs -f           # لاگ‌ها
-docker compose down              # توقف
-```
-
-سرویس روی پورت `8080` بالا می‌آید: `/extract`، `/extract/video`، `/extract/base64`
-و داشبورد در `/dashboard`. مستندات زنده‌ی API: `http://localhost:8080/docs`
-
-### داده‌ها بیرون از داکر می‌مانند
-
-فولدر `./data` روی هاست به‌صورت volume به `/app/data` داخل کانتینر mount می‌شود:
+همه‌ی داده‌ها در پوشه‌ی `./data` (قابل تغییر با `DATA_DIR` در `.env`) نگه‌داری می‌شوند:
 
 ```
 ./data/
@@ -133,47 +147,6 @@ docker compose down              # توقف
 ├── inputs/    # ویدیوهای آپلودشده
 └── app.db     # دیتابیس SQLite
 ```
-
-با `docker compose down` یا حذف کانتینر، هیچ‌کدام از بین نمی‌روند.
-
-### نکته‌ی مهم: آدرس vLLM از داخل کانتینر
-
-اگر vLLM روی خودِ همین ماشین (بیرون از داکر) اجراست، `localhost` داخل کانتینر
-به معنی خود کانتینر است؛ در `.env` استفاده کنید:
-
-```
-VLLM_BASE_URL=http://host.docker.internal:8005/v1
-```
-
-اگر vLLM روی سرور دیگری است، همان IP/LAN قبلی کار می‌کند.
-
-### اگر PyPI بسته است
-
-هر دو لایه‌ی شبکه‌ی build پیش‌فرض روی میرورهای داخلی IME هستند:
-
-- **ایمیج پایه:** `dockerhub.ime.co.ir/library/python:3.12-slim-bookworm` (host-based)
-  - ⚠️ در شبکه‌های مختلف ممکن است DNS مقدار پیش‌فرض را حل نکند (split-horizon).
-    روی سرور مقصد `python3 scripts/probe_base_registry.py` را اجرا کنید تا
-    registry host-based سالمِ همان شبکه پیدا شود، و در `.env` سرور بگذارید:
-    `REGISTRY_PREFIX=<هاست-سالم>/`
-    (همچنین `DEBIAN_MIRROR=` و `PIP_INDEX_URL=` در صورت لزوم.)
-  - build-arg ‏`REGISTRY_PREFIX`؛ جایگزین تست‌شده: `registry.ime.co.ir/`.
-    در شبکه‌ی باز خالی کنید.
-  - ⚠️ مسیرهای path-mounted ‏Nexus مثل `repo.ime.co.ir/repository/<name>/...`
-    با `FROM` داکر کار **نمی‌کنند** (خطای `not found`) چون داکر `/v2/` را مستقیم
-    بعد از host می‌گذارد؛ فقط endpoint ‏host-based مجاز است.
-  - directive ‏`#syntax` عمداً حذف شده تا BuildKit برای frontend سراغ docker.io نرود
-    (منبع تایم‌اوت‌های `registry-1.docker.io`).
-- **APT (داخل ایمیج دبیان):** `https://linux.repo.ime.co.ir/repository/debian`
-  (build-arg ‏`DEBIAN_MIRROR`)
-- **pip:** `https://pypi.repo.ime.co.ir/repository/pypi-group/simple/`
-  (build-argهای ‏`PIP_INDEX_URL` و `PIP_TRUSTED_HOST`)
-
-علاوه بر آن، در `%APPDATA%\pip\pip.ini` و `registry-mirrors` داکر
-(`https://dockerhub.ime.co.ir`) روی این ماشین پیکربندی و تست شده است.
-نکته: اولین درخواست از آینه‌ی PyPI ممکن است ~۴۰ ثانیه طول بکشد
-(Nexus در حال گرم‌کردن کش است)؛ `timeout=120` در pip.ini برای همین است.
-اگر build قبلی روی pull ‏docker.io گیر کرده، Ctrl+C بزنید و دوباره build کنید.
 
 ## امنیت
 
@@ -190,8 +163,6 @@ VLLM_BASE_URL=http://host.docker.internal:8005/v1
 | XSS داشبورد | همه‌ی مقادیر پویا در سمت کلاینت escape می‌شوند |
 | خروجی مدل (LLM05) | خروجی vLLM فقط به‌صورت JSON با اسکیما ثابت نرمال/اعتبارسنجی می‌شود؛ هرگز در SQL/shell/HTML خام استفاده نمی‌شود |
 | SQL | همه‌ی کوئری‌ها parameterized (SQLite) |
-| ایمیج داکر | کاربر non-root (`appuser`)، `.env` و `data/` خارج از ایمیج |
-| وابستگی‌ها | نسخه‌ها در `requirements-docker.txt` pin شده‌اند (build تکرورپذیر) |
 | `/health` | حداقلی (`{"status":"ok"}`) تا topology داخلی لو نرود |
 
 ### ریسک‌های باقی‌مانده / توصیه‌ها
