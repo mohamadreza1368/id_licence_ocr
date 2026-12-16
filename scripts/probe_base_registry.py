@@ -102,6 +102,25 @@ def pick_pypi() -> str | None:
     return (internal or usable or [None])[0]
 
 
+def probe_apt() -> None:
+    """بررسی دسترسی میزبان به آینه‌ی APT و وضعیت DNS سیستم."""
+    apt_base = "https://linux.repo.ime.co.ir/repository/debian"
+    try:
+        ip = socket.gethostbyname("linux.repo.ime.co.ir")
+    except Exception:
+        ip = "NXDOMAIN"
+    trixie = http_status(f"{apt_base}/dists/trixie/InRelease")
+    bookworm = http_status(f"{apt_base}/dists/bookworm/InRelease")
+    print(f"  apt     linux.repo.ime.co.ir         ip={ip:15} trixie={trixie:5} bookworm={bookworm:5}")
+    resolv = Path("/etc/resolv.conf")
+    if resolv.exists():
+        lines = [l.strip() for l in resolv.read_text(errors="ignore").splitlines() if l.strip().startswith("nameserver")]
+        print(f"  host    /etc/resolv.conf: {', '.join(lines) or 'empty'}")
+        if any("127.0.0.53" in l for l in lines):
+            print("  [!] systemd-resolved (127.0.0.53) فعال است: BuildKit داخل کانتینر به 8.8.8.8 برمی‌گردد؛")
+            print("      در /etc/docker/daemon.json مقدار {\"dns\": [\"<IP-DNS-داخلی>\"]} بگذارید و docker را restart کنید.")
+
+
 def set_env(path: Path, key: str, value: str) -> None:
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     pattern = re.compile(rf"^{key}=.*$", re.MULTILINE)
@@ -118,6 +137,8 @@ def main() -> int:
     reg = pick_docker()
     print("پروب ایندکس pip:")
     pip = pick_pypi()
+    print("پروب آینه‌ی APT و DNS میزبان:")
+    probe_apt()
 
     if not reg:
         print("\nهیچ registry host-based سالمی از این سرور پیدا نشد.")

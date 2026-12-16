@@ -13,11 +13,10 @@ ARG APT_MIRROR=https://linux.repo.ime.co.ir/repository/debian
 RUN if [ -n "$APT_MIRROR" ]; then \
       . /etc/os-release && \
       rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources && \
-      printf 'deb %s %s main\ndeb %s %s-updates main\n' \
-        "$APT_MIRROR" "$VERSION_CODENAME" "$APT_MIRROR" "$VERSION_CODENAME" \
+      printf 'deb %s %s main\n' "$APT_MIRROR" "$VERSION_CODENAME" \
         > /etc/apt/sources.list; \
     fi \
- && apt-get update \
+ && (apt-get update -o APT::Update::Error-Mode=any || { echo "--- /etc/resolv.conf ---"; cat /etc/resolv.conf; exit 1; }) \
  && (apt-get install -y --no-install-recommends libglib2.0-0 || apt-get install -y --no-install-recommends libglib2.0-0t64) \
  && rm -rf /var/lib/apt/lists/*
 
