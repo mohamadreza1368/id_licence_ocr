@@ -2,8 +2,8 @@
 
 استفاده:
     python scripts/evaluate_ocr.py --gt path/to/ground_truth_jsons
-    python scripts/evaluate_ocr.py --gt path/to/gt --pred data/outputs --report report.json
-    python scripts/evaluate_ocr.py --gt path/to/gt --csv mismatches.csv
+    python scripts/evaluate_ocr.py --gt path/to/gt --pred results.json --report report.json
+    python scripts/evaluate_ocr.py --gt path/to/gt --pred data/outputs --csv mismatches.csv
 
 معیارهای محاسبه‌شده (هم به‌صورت خام/Strict و هم نرمال‌شده برای فارسی و ارقام):
     - Card Exact Match (تطبیق کامل هر ۶ فیلد کارت)
@@ -56,24 +56,64 @@ def levenshtein(a: list[str] | str, b: list[str] | str) -> int:
     return prev[-1]
 
 
+def _normalize_card(raw: dict) -> dict[str, str]:
+    return {field: "" if raw.get(field) is None else str(raw.get(field)).strip() for field in FIELDS}
+
+
 def _load_json(path: Path) -> dict[str, str]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"فایل JSON آبجکت نیست: {path}")
-    return {field: "" if data.get(field) is None else str(data.get(field)).strip() for field in FIELDS}
+    return _normalize_card(data)
 
 
-def _build_pred_index(pred_dir: Path) -> tuple[dict[str, Path], dict[str, list[Path]]]:
-    exact: dict[str, Path] = {}
-    base_map: dict[str, list[Path]] = {}
-    for p in sorted(pred_dir.glob("*.json")):
-        exact[p.stem] = p
+def _load_pred_source(pred_path: Path) -> tuple[dict[str, tuple[str, dict[str, str]]], dict[str, list[tuple[str, dict[str, str]]]], set[str]]:
+    """لود پیش‌بینی‌ها از پوشه‌ی JSONها یا یک فایل خروجی تجمیعی (دارای results)."""
+    exact: dict[str, tuple[str, dict[str, str]]] = {}
+    base_map: dict[str, list[tuple[str, dict[str, str]]]] = {}
+    failed: set[str] = set()
+
+    if pred_path.is_file():
+        payload = json.loads(pred_path.read_text(encoding="utf-8"))
+        items = payload.get("results") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            raise ValueError(f"فرمت فایل پیش‌بینی پشتیبانی نمی‌شود (results پیدا نشد): {pred_path}")
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            fname = str(item.get("filename") or "")
+            if not fname:
+                continue
+            stem = Path(fname).stem
+            slug_stem = _slug(fname)
+            if item.get("status") not in (None, "success"):
+                failed.add(stem)
+                failed.add(slug_stem)
+                continue
+            raw_card = item.get("card") or (item.get("api_response") or {}).get("card")
+            if not isinstance(raw_card, dict):
+                failed.add(stem)
+                failed.add(slug_stem)
+                continue
+            entry = (fname, _normalize_card(raw_card))
+            exact[stem] = entry
+            exact.setdefault(slug_stem, entry)
+        return exact, base_map, failed
+
+    for p in sorted(pred_path.glob("*.json")):
+        card = _load_json(p)
+        entry = (p.name, card)
+        exact[p.stem] = entry
         stripped = _TS_SUFFIX_RE.sub("", p.stem)
-        base_map.setdefault(stripped, []).append(p)
-    return exact, base_map
+        base_map.setdefault(stripped, []).append(entry)
+    return exact, base_map, failed
 
 
-def _find_pred(gt_path: Path, exact: dict[str, Path], base_map: dict[str, list[Path]]) -> Path | None:
+def _find_pred(
+    gt_path: Path,
+    exact: dict[str, tuple[str, dict[str, str]]],
+    base_map: dict[str, list[tuple[str, dict[str, str]]]],
+) -> tuple[str, dict[str, str]] | None:
     stem = gt_path.stem
     slug_stem = _slug(gt_path.name)
     for key in (stem, slug_stem):
@@ -82,19 +122,19 @@ def _find_pred(gt_path: Path, exact: dict[str, Path], base_map: dict[str, list[P
     for key in (stem, slug_stem):
         candidates = base_map.get(key)
         if candidates:
-            # جدیدترین خروجی در صورت وجود پسوند زمان‌دار
             return candidates[-1]
     return None
 
 
-def evaluate(gt_dir: Path, pred_dir: Path) -> dict:
+def evaluate(gt_dir: Path, pred_path: Path) -> dict:
     gt_files = sorted(gt_dir.glob("*.json"))
     if not gt_files:
         raise FileNotFoundError(f"هیچ فایل JSON در مسیر Ground Truth پیدا نشد: {gt_dir}")
 
-    exact_idx, base_idx = _build_pred_index(pred_dir)
+    exact_idx, base_idx, failed_set = _load_pred_source(pred_path)
 
     missing_gt: list[str] = []
+    failed_gt: list[str] = []
     errors_detail: list[dict] = []
 
     field_stats = {
@@ -116,13 +156,16 @@ def evaluate(gt_dir: Path, pred_dir: Path) -> dict:
     card_norm_match = 0
 
     for gt_path in gt_files:
-        pred_path = _find_pred(gt_path, exact_idx, base_idx)
-        if pred_path is None:
-            missing_gt.append(gt_path.name)
+        found = _find_pred(gt_path, exact_idx, base_idx)
+        if found is None:
+            if gt_path.stem in failed_set or _slug(gt_path.name) in failed_set:
+                failed_gt.append(gt_path.name)
+            else:
+                missing_gt.append(gt_path.name)
             continue
 
+        pred_name, pred_card = found
         gt_card = _load_json(gt_path)
-        pred_card = _load_json(pred_path)
         matched_cards += 1
 
         all_strict = True
@@ -171,7 +214,7 @@ def evaluate(gt_dir: Path, pred_dir: Path) -> dict:
             errors_detail.append(
                 {
                     "gt_file": gt_path.name,
-                    "pred_file": pred_path.name,
+                    "pred_file": pred_name,
                     "mismatches": card_mismatches,
                 }
             )
@@ -208,9 +251,10 @@ def evaluate(gt_dir: Path, pred_dir: Path) -> dict:
 
     return {
         "gt_dir": str(gt_dir),
-        "pred_dir": str(pred_dir),
+        "pred_source": str(pred_path),
         "gt_total": len(gt_files),
         "matched_cards": matched_cards,
+        "failed_predictions": failed_gt,
         "missing_predictions": missing_gt,
         "overall": {
             "card_exact_strict": round(card_strict_match / mc * 100, 2),
@@ -233,6 +277,7 @@ def _print_summary(report: dict) -> None:
     print("=== خلاصه ارزیابی OCR ===")
     print(f"  تعداد فایل‌های GT     : {report['gt_total']}")
     print(f"  تعداد کارت‌های تطبیقی : {report['matched_cards']}")
+    print(f"  فایل‌های ناموفق (API)  : {len(report['failed_predictions'])}")
     print(f"  فایل‌های بدون خروجی   : {len(report['missing_predictions'])}")
     print()
     print(f"  دقت کل کارت (Strict)     : {ov['card_exact_strict']:6.2f}%")
@@ -268,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         "--pred",
         type=Path,
         default=settings.OUTPUTS_DIR,
-        help=f"پوشه‌ی خروجی‌های تولیدشده (پیش‌فرض {settings.OUTPUTS_DIR})",
+        help=f"پوشه‌ی خروجی‌ها یا فایل JSON تجمیعی results (پیش‌فرض {settings.OUTPUTS_DIR})",
     )
     parser.add_argument("--report", type=Path, default=None, help="ذخیره‌ی گزارش کامل به فرمت JSON")
     parser.add_argument("--csv", type=Path, default=None, help="ذخیره‌ی فهرست خطاهای فیلدها در فایل CSV")
