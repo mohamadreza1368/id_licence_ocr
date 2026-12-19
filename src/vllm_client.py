@@ -54,6 +54,8 @@ def extract_card(image_path: str | Path) -> dict[str, str]:
 
     last_error: Exception | None = None
     for attempt in range(settings.MAX_RETRIES + 1):
+        raw = ""
+        finish_reason = None
         try:
             response = get_client().chat.completions.create(
                 model=settings.VLLM_MODEL,
@@ -61,11 +63,25 @@ def extract_card(image_path: str | Path) -> dict[str, str]:
                 #guided_json=...,  # در صورت پشتیبانی vLLM می‌توانید اسکیما را هم اضافه کنید
                 response_format={"type": "json_object"},
                 temperature=0.0,
-                max_tokens=512,
+                max_tokens=2048,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
-            raw = response.choices[0].message.content or ""
+            choice = response.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            raw = choice.message.content or ""
             return parse_card_json(raw)
-        except (OutputFormatError, Exception) as exc:  # noqa: BLE001
+        except OutputFormatError as exc:
+            last_error = exc
+            logger.warning(
+                "تلاش %d/%d برای %s ناموفق بود: %s (finish_reason=%s, raw=%r)",
+                attempt + 1,
+                settings.MAX_RETRIES + 1,
+                Path(image_path).name,
+                exc,
+                finish_reason,
+                raw[:300],
+            )
+        except Exception as exc:  # noqa: BLE001
             last_error = exc
             logger.warning(
                 "تلاش %d/%d برای %s ناموفق بود: %s",
