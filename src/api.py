@@ -27,6 +27,7 @@ import logging
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -39,7 +40,7 @@ from .storage import INPUTS_DIR, save_image
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="National ID Card OCR (vLLM)", version="1.2.0")
+app = FastAPI(title="National ID Card OCR (vLLM)", version="1.2.0", docs_url=None, redoc_url=None)
 app.include_router(dashboard_router)
 
 # فونت‌ها و assetهای استاتیک داشبورد (وزیرمتن و ...)
@@ -109,6 +110,18 @@ ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/bmp", "
 class Base64Request(BaseModel):
     image_base64: str
     filename: str | None = None
+
+
+@app.get("/docs", include_in_schema=False)
+def custom_swagger_ui():
+    """مستندات آفلاین Swagger UI با فایل‌های محلی بدون نیاز به CDN."""
+    return get_swagger_ui_html(
+        openapi_url=app.openapi_url or "/openapi.json",
+        title=f"{app.title} - Docs",
+        swagger_js_url="/static/swagger/swagger-ui-bundle.js",
+        swagger_css_url="/static/swagger/swagger-ui.css",
+        swagger_favicon_url="data:image/svg+xml,",
+    )
 
 
 @app.get("/health")
