@@ -2,7 +2,7 @@ import os
 import torch
 import config
 from tokenizer import CTCLabelConverter
-from model import MobileOCRNet
+from model import build_ocr_model
 
 class ExportableOCRNet(torch.nn.Module):
     """
@@ -25,13 +25,15 @@ def export_models(checkpoint_path=None):
         checkpoint_path = os.path.join(config.CHECKPOINTS_DIR, "best_mobile_ocr.pth")
 
     converter = CTCLabelConverter(config.ALL_CHARS)
-    model = MobileOCRNet(num_classes=converter.num_classes)
 
     if os.path.exists(checkpoint_path):
         checkpoint = torch.load(checkpoint_path, map_location="cpu")
+        arch = checkpoint.get("arch", "mobile")
+        model = build_ocr_model(num_classes=converter.num_classes, arch=arch)
         model.load_state_dict(checkpoint["model_state_dict"])
-        print(f"[*] Loaded trained weights from: {checkpoint_path}")
+        print(f"[*] Loaded trained weights ({model.__class__.__name__}) from: {checkpoint_path}")
     else:
+        model = build_ocr_model(num_classes=converter.num_classes, arch="strong")
         print(f"[!] Warning: No checkpoint found at {checkpoint_path}. Exporting architecture for test.")
 
     model.eval()

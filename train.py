@@ -21,7 +21,7 @@ if hasattr(sys.stderr, "reconfigure"):
 import config
 from tokenizer import CTCLabelConverter
 from dataset import PersianOCRDataset, ocr_collate_fn
-from model import MobileOCRNet
+from model import build_ocr_model
 
 def levenshtein_distance(s1: str, s2: str) -> int:
     """
@@ -176,7 +176,8 @@ def train(
     val_interval: int = 1,
     real_val_file: str = config.REAL_VAL_FILE,
     real_val_interval: int = config.REAL_VAL_INTERVAL,
-    scheduler_type: str = "auto"
+    scheduler_type: str = "auto",
+    arch: str = "strong"
 ):
     os.makedirs(config.CHECKPOINTS_DIR, exist_ok=True)
     device = torch.device(config.DEVICE)
@@ -247,10 +248,11 @@ def train(
     print(f"[*] Vocabulary Size    : {converter.num_classes} characters (including CTC blank)")
 
     # Initialize model
-    model = MobileOCRNet(num_classes=converter.num_classes).to(device)
+    model = build_ocr_model(num_classes=converter.num_classes, arch=arch).to(device)
+    model_name = model.__class__.__name__
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     model_size_mb = total_params * 4 / (1024 * 1024)
-    print(f"[*] Model Architecture : MobileOCRNet (~{model_size_mb:.2f} MB, {total_params:,} parameters)")
+    print(f"[*] Model Architecture : {model_name} [arch={arch}] (~{model_size_mb:.2f} MB FP32, {total_params:,} parameters)")
 
     criterion = nn.CTCLoss(blank=converter.blank_idx, zero_infinity=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=config.WEIGHT_DECAY)
@@ -285,7 +287,8 @@ def train(
         if mlflow_module:
             try:
                 mlflow_module.log_params({
-                    "model_architecture": "MobileOCRNet",
+                    "model_architecture": model_name,
+                    "arch": arch,
                     "model_params": total_params,
                     "model_size_mb": round(model_size_mb, 2),
                     "epochs": epochs,
@@ -426,6 +429,7 @@ def train(
             save_path = best_synth_model_path if real_val_loader else best_model_path
             torch.save({
                 'epoch': epoch,
+                'arch': arch,
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'val_acc': seq_acc,
@@ -481,6 +485,7 @@ def train(
                 best_real_loss = real_loss
                 real_ckpt_data = {
                     'epoch': epoch,
+                    'arch': arch,
                     'model_state_dict': model.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
                     'real_acc': real_seq_acc,
@@ -592,6 +597,7 @@ if __name__ == "__main__":
     parser.add_argument("--real_val_file", type=str, default=config.REAL_VAL_FILE, help="Path to real validation data file (default: data/real_val.txt)")
     parser.add_argument("--real_val_interval", type=int, default=config.REAL_VAL_INTERVAL, help="Interval in epochs for real data benchmark (default: 1)")
     parser.add_argument("--scheduler", type=str, default="auto", choices=["auto", "plateau", "cosine"], help="LR scheduler: 'auto' uses plateau on real val when available, else cosine")
+    parser.add_argument("--arch", type=str, default="strong", choices=["strong", "mobile"], help="OCR architecture: 'strong' (ResNet-SE + BiLSTM-256) or 'mobile' (legacy DW-sep + BiLSTM-128)")
     args = parser.parse_args()
 
     train(
@@ -605,5 +611,6 @@ if __name__ == "__main__":
         val_interval=args.val_interval,
         real_val_file=args.real_val_file,
         real_val_interval=args.real_val_interval,
-        scheduler_type=args.scheduler
+        scheduler_type=args.scheduler,
+        arch=args.arch
     )

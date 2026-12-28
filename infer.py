@@ -12,7 +12,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 import config
 from tokenizer import CTCLabelConverter
-from model import MobileOCRNet
+from model import build_ocr_model
 from prepare_dataset import extract_field_points, get_coordinate_reference
 
 def validate_iranian_national_id(code: str) -> bool:
@@ -42,12 +42,14 @@ class NationalCardOCR:
         if checkpoint_path is None:
             checkpoint_path = os.path.join(config.CHECKPOINTS_DIR, "best_mobile_ocr.pth")
 
-        self.model = MobileOCRNet(num_classes=self.converter.num_classes)
         if os.path.exists(checkpoint_path):
             ckpt = torch.load(checkpoint_path, map_location=self.device)
+            arch = ckpt.get("arch", "mobile")
+            self.model = build_ocr_model(num_classes=self.converter.num_classes, arch=arch)
             self.model.load_state_dict(ckpt["model_state_dict"])
-            print(f"[*] Loaded OCR model from {checkpoint_path}")
+            print(f"[*] Loaded OCR model ({self.model.__class__.__name__}) from {checkpoint_path}")
         else:
+            self.model = build_ocr_model(num_classes=self.converter.num_classes, arch="strong")
             print(f"[!] Warning: Checkpoint {checkpoint_path} not found. Running with uninitialized weights.")
 
         self.model.to(self.device)
