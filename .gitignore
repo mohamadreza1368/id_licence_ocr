@@ -12,6 +12,7 @@ checkpoints/
 # Data and crops
 data/
 *.png
+!assets/front.png
 *.jpg
 *.jpeg
 *.bmp

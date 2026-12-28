@@ -23,28 +23,50 @@ from tokenizer import CTCLabelConverter
 from dataset import PersianOCRDataset, ocr_collate_fn
 from model import MobileOCRNet
 
-def compute_accuracy(preds, targets):
+def levenshtein_distance(s1: str, s2: str) -> int:
     """
-    Computes exact match sequence accuracy and character-level accuracy.
+    Computes character-level Levenshtein edit distance between two strings.
+    """
+    if s1 == s2:
+        return 0
+    if len(s1) < len(s2):
+        s1, s2 = s2, s1
+    if not s2:
+        return len(s1)
+
+    prev = list(range(len(s2) + 1))
+    for i, c1 in enumerate(s1, 1):
+        curr = [i]
+        for j, c2 in enumerate(s2, 1):
+            cost = 0 if c1 == c2 else 1
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+def compute_accuracy(preds, targets, converter: CTCLabelConverter = None):
+    """
+    Computes exact match sequence accuracy and edit-distance character accuracy (1 - CER).
+    If converter is provided, both predictions and ground-truth labels are normalized first.
     """
     exact_matches = 0
     total_samples = len(preds)
 
     total_chars = 0
-    char_matches = 0
+    total_edit_dist = 0
 
     for pred, gt in zip(preds, targets):
+        if converter is not None:
+            pred = converter.normalize(pred)
+            gt = converter.normalize(gt)
+
         if pred == gt:
             exact_matches += 1
 
-        min_len = min(len(pred), len(gt))
-        for p_c, g_c in zip(pred[:min_len], gt[:min_len]):
-            if p_c == g_c:
-                char_matches += 1
-        total_chars += max(len(pred), len(gt), 1)
+        total_edit_dist += levenshtein_distance(pred, gt)
+        total_chars += max(len(gt), len(pred), 1)
 
     seq_acc = exact_matches / max(total_samples, 1)
-    char_acc = char_matches / max(total_chars, 1)
+    char_acc = max(0.0, 1.0 - (total_edit_dist / max(total_chars, 1)))
     return seq_acc, char_acc
 
 def evaluate(model, val_loader, converter, criterion, device, epoch=None, total_epochs=None, desc=None):
@@ -82,11 +104,10 @@ def evaluate(model, val_loader, converter, criterion, device, epoch=None, total_
             all_preds.extend(decoded_texts)
             all_targets.extend(raw_labels)
 
-            current_avg_loss = val_loss / max(len(all_targets) // max(images.size(0), 1), 1)
             val_pbar.set_postfix({"eval_loss": f"{loss.item():.4f}"})
 
     avg_loss = val_loss / max(len(val_loader), 1)
-    seq_acc, char_acc = compute_accuracy(all_preds, all_targets)
+    seq_acc, char_acc = compute_accuracy(all_preds, all_targets, converter=converter)
     return avg_loss, seq_acc, char_acc, all_preds, all_targets
 
 def check_server_reachable(uri: str, timeout: float = 2.0) -> bool:
@@ -154,7 +175,8 @@ def train(
     run_name: str = None,
     val_interval: int = 1,
     real_val_file: str = config.REAL_VAL_FILE,
-    real_val_interval: int = config.REAL_VAL_INTERVAL
+    real_val_interval: int = config.REAL_VAL_INTERVAL,
+    scheduler_type: str = "auto"
 ):
     os.makedirs(config.CHECKPOINTS_DIR, exist_ok=True)
     device = torch.device(config.DEVICE)
@@ -232,7 +254,24 @@ def train(
 
     criterion = nn.CTCLoss(blank=converter.blank_idx, zero_infinity=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=config.WEIGHT_DECAY)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+
+    if scheduler_type == "auto":
+        effective_scheduler = "plateau" if real_val_loader is not None else "cosine"
+    else:
+        effective_scheduler = scheduler_type
+
+    if effective_scheduler == "plateau":
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode="max",
+            factor=0.5,
+            patience=3,
+            min_lr=1e-6
+        )
+        print("[*] LR Scheduler       : ReduceLROnPlateau (guided by real/val char accuracy)")
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+        print("[*] LR Scheduler       : CosineAnnealingLR")
 
     # Initialize MLflow
     mlflow_module = None
@@ -263,15 +302,16 @@ def train(
                     "real_val_samples": len(real_val_dataset) if real_val_dataset else 0,
                     "real_val_interval": real_val_interval,
                     "optimizer": "AdamW",
-                    "scheduler": "CosineAnnealingLR"
+                    "scheduler": effective_scheduler
                 })
             except Exception as e:
                 print(f"[!] Warning: Could not log parameters to MLflow: {e}")
 
-    best_val_acc = 0.0
-    best_char_acc = 0.0
-    best_real_acc = 0.0
-    best_real_char_acc = 0.0
+    best_val_acc = -1.0
+    best_char_acc = -1.0
+    best_real_acc = -1.0
+    best_real_char_acc = -1.0
+    best_real_loss = float("inf")
 
     best_model_path = os.path.join(config.CHECKPOINTS_DIR, "best_mobile_ocr.pth")
     best_real_model_path = os.path.join(config.CHECKPOINTS_DIR, "best_real_ocr.pth")
@@ -324,7 +364,8 @@ def train(
                 "lr": f"{current_lr:.6f}"
             })
 
-        scheduler.step()
+        if effective_scheduler == "cosine":
+            scheduler.step()
         train_loss = train_loss / max(len(train_loader), 1)
         elapsed = time.time() - epoch_start
 
@@ -376,7 +417,10 @@ def train(
                 print(f"[!] Warning: Failed to log epoch {epoch} to MLflow: {e}")
 
         # Save synthetic checkpoint if real_val_loader is not active
-        if should_run_synth_val and seq_acc >= best_val_acc:
+        if should_run_synth_val and (
+            seq_acc > best_val_acc
+            or (seq_acc == best_val_acc and char_acc >= best_char_acc)
+        ):
             best_val_acc = seq_acc
             best_char_acc = char_acc
             save_path = best_synth_model_path if real_val_loader else best_model_path
@@ -413,27 +457,35 @@ def train(
             )
 
             print(f"   Real Samples Evaluated : {len(real_val_dataset):,}")
-            print(f"   Real CTC Loss          : {real_loss:.4f}")
-            print(f"   Real Seq Accuracy (Exact Match): {real_seq_acc * 100:.2f}% (Previous Best: {best_real_acc * 100:.2f}%)")
-            print(f"   Real Character Accuracy        : {real_char_acc * 100:.2f}%")
+            print(f"   Real CTC Loss          : {real_loss:.4f} (Best: {best_real_loss if best_real_loss < float('inf') else 0.0:.4f})")
+            print(f"   Real Seq Accuracy (Exact Match): {real_seq_acc * 100:.2f}% (Previous Best: {max(best_real_acc, 0.0) * 100:.2f}%)")
+            print(f"   Real Character Accuracy (1-CER): {real_char_acc * 100:.2f}% (Previous Best: {max(best_real_char_acc, 0.0) * 100:.2f}%)")
             print("   " + "-" * 66)
             print("   Real Data Predictions Inspection (نمونه مقایسه خروجی روی کارت‌های واقعی):")
             for r_idx in range(min(5, len(real_preds))):
-                matched_tag = "[MATCH]" if real_gts[r_idx] == real_preds[r_idx] else "[DIFF] "
-                print(f"     #{r_idx + 1:02d} {matched_tag} GT: '{real_gts[r_idx]}' | Pred: '{real_preds[r_idx]}'")
+                norm_gt = converter.normalize(real_gts[r_idx])
+                norm_pred = converter.normalize(real_preds[r_idx])
+                matched_tag = "[MATCH]" if norm_gt == norm_pred else "[DIFF] "
+                print(f"     #{r_idx + 1:02d} {matched_tag} GT: '{norm_gt}' | Pred: '{norm_pred}'")
             print("=" * 70)
 
-            # Re-evaluate weights on real data!
-            is_improved = (real_seq_acc > best_real_acc) or (real_seq_acc == best_real_acc and real_char_acc >= best_real_char_acc)
-            if is_improved or best_real_acc == 0.0:
+            # Update saved weights strictly when real validation metric improves
+            is_improved = (
+                (real_seq_acc > best_real_acc)
+                or (real_seq_acc == best_real_acc and real_char_acc > best_real_char_acc)
+                or (real_seq_acc == best_real_acc and real_char_acc == best_real_char_acc and real_loss < best_real_loss)
+            )
+            if is_improved:
                 best_real_acc = real_seq_acc
                 best_real_char_acc = real_char_acc
+                best_real_loss = real_loss
                 real_ckpt_data = {
                     'epoch': epoch,
                     'model_state_dict': model.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
                     'real_acc': real_seq_acc,
                     'real_char_acc': real_char_acc,
+                    'real_loss': real_loss,
                     'vocab': converter.character,
                     'is_real_benchmark': True
                 }
@@ -442,6 +494,11 @@ def train(
                 print(f"\n   >>> [★ NEW BEST REAL CHECKPOINT SAVED ★] -> {best_model_path}")
                 print(f"       Exact Sequence Match on REAL cards: {best_real_acc * 100:.2f}%")
                 print(f"       Character Accuracy on REAL cards   : {best_real_char_acc * 100:.2f}%\n")
+            else:
+                print(f"\n   >>> [NO IMPROVEMENT] Keeping previous best weights (Seq: {max(best_real_acc, 0.0) * 100:.2f}%, Char: {max(best_real_char_acc, 0.0) * 100:.2f}%)\n")
+
+            if effective_scheduler == "plateau":
+                scheduler.step(real_char_acc)
 
             if mlflow_module:
                 try:
@@ -453,15 +510,18 @@ def train(
                 except Exception as e:
                     print(f"[!] Warning: Failed to log real validation metrics to MLflow: {e}")
 
+        if effective_scheduler == "plateau" and real_val_loader is None and should_run_synth_val:
+            scheduler.step(char_acc)
+
         print("-" * 70)
 
     print("\n" + "=" * 70)
     print("  Training Completed Successfully!")
     if real_val_dataset:
-        print(f"  - Best REAL Card Sequence Accuracy    : {best_real_acc * 100:.2f}%")
-        print(f"  - Best REAL Card Character Accuracy   : {best_real_char_acc * 100:.2f}%")
-    print(f"  - Best Synthetic Sequence Accuracy   : {best_val_acc * 100:.2f}%")
-    print(f"  - Best Synthetic Character Accuracy  : {best_char_acc * 100:.2f}%")
+        print(f"  - Best REAL Card Sequence Accuracy    : {max(best_real_acc, 0.0) * 100:.2f}%")
+        print(f"  - Best REAL Card Character Accuracy   : {max(best_real_char_acc, 0.0) * 100:.2f}%")
+    print(f"  - Best Synthetic Sequence Accuracy   : {max(best_val_acc, 0.0) * 100:.2f}%")
+    print(f"  - Best Synthetic Character Accuracy  : {max(best_char_acc, 0.0) * 100:.2f}%")
     print(f"  - Deployed Checkpoint Path           : {best_model_path}")
     print("=" * 70)
 
@@ -530,7 +590,8 @@ if __name__ == "__main__":
     parser.add_argument("--no_mlflow", action="store_true", help="Disable MLflow logging")
     parser.add_argument("--val_interval", type=int, default=1, help="Interval in epochs for synthetic validation (default: 1)")
     parser.add_argument("--real_val_file", type=str, default=config.REAL_VAL_FILE, help="Path to real validation data file (default: data/real_val.txt)")
-    parser.add_argument("--real_val_interval", type=int, default=config.REAL_VAL_INTERVAL, help="Interval in epochs for real data benchmark (default: 10)")
+    parser.add_argument("--real_val_interval", type=int, default=config.REAL_VAL_INTERVAL, help="Interval in epochs for real data benchmark (default: 1)")
+    parser.add_argument("--scheduler", type=str, default="auto", choices=["auto", "plateau", "cosine"], help="LR scheduler: 'auto' uses plateau on real val when available, else cosine")
     args = parser.parse_args()
 
     train(
@@ -543,5 +604,6 @@ if __name__ == "__main__":
         run_name=args.run_name,
         val_interval=args.val_interval,
         real_val_file=args.real_val_file,
-        real_val_interval=args.real_val_interval
+        real_val_interval=args.real_val_interval,
+        scheduler_type=args.scheduler
     )

@@ -125,8 +125,8 @@ def ocr_collate_fn(batch, converter: CTCLabelConverter):
         else:
             padded = img
         padded_images.append(padded)
-        # Sequence length after 4x downsampling in the CNN
-        input_lengths.append(max_w // 4)
+        # Sequence length after 4x downsampling in the CNN (use actual unpadded width)
+        input_lengths.append(w // 4)
 
     padded_images = torch.stack(padded_images, dim=0)
 
