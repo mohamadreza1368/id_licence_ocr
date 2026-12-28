@@ -553,27 +553,46 @@ def draw_text_right_aligned(
     font: ImageFont.FreeTypeFont,
     fill: Tuple[int, int, int],
     tracking: int = 0,
+    slash_font: Optional[ImageFont.FreeTypeFont] = None,
+    slash_y_offset: int = 0,
 ) -> Tuple[int, int, int, int]:
     """
     Draws text right-aligned at (right_x, y_center) and returns tight bbox (xmin, ymin, xmax, ymax).
+    When tracking > 0 or slash_font is provided, draws char-by-char so '/' aligns vertically
+    and matches the height of Persian digits (fixes BYekan+ Bold's tall high '/' glyph).
     """
-    if tracking > 0 and len(text) > 1:
+    use_char_by_char = (tracking > 0 or (slash_font is not None and "/" in text)) and len(text) > 1
+    if use_char_by_char:
         total_w = 0
-        glyph_widths = []
+        glyph_info = []
         min_top, max_bot = 9999, -9999
         for ch in text:
-            bb = draw.textbbox((0, 0), ch, font=font)
+            use_f = slash_font if (ch == "/" and slash_font is not None) else font
+            bb = draw.textbbox((0, 0), ch, font=use_f)
             gw = bb[2] - bb[0]
-            glyph_widths.append((ch, bb, gw))
+            glyph_info.append((ch, use_f, bb, gw))
             total_w += gw + tracking
-            min_top = min(min_top, bb[1])
-            max_bot = max(max_bot, bb[3])
+            # Measure vertical baseline strictly from digits when present
+            if ch != "/":
+                min_top = min(min_top, bb[1])
+                max_bot = max(max_bot, bb[3])
+        if min_top > max_bot:
+            for _, _, bb, _ in glyph_info:
+                min_top = min(min_top, bb[1])
+                max_bot = max(max_bot, bb[3])
         total_w -= tracking
         th = max_bot - min_top
         cur_x = right_x - total_w
         y_base = y_center - th // 2 - min_top
-        for ch, bb, gw in glyph_widths:
-            draw.text((cur_x - bb[0], y_base), ch, font=font, fill=fill)
+        digit_mid_y = y_center
+        for ch, use_f, bb, gw in glyph_info:
+            if ch == "/" and slash_font is not None:
+                sh = bb[3] - bb[1]
+                # Center '/' vertically on the exact midline of the Persian digits
+                sy = digit_mid_y - sh // 2 - bb[1] + slash_y_offset
+                draw.text((cur_x - bb[0], sy), ch, font=use_f, fill=fill)
+            else:
+                draw.text((cur_x - bb[0], y_base), ch, font=use_f, fill=fill)
             cur_x += gw + tracking
         return (right_x - total_w, y_center - th // 2, right_x, y_center + th // 2)
     else:
@@ -867,9 +886,31 @@ def render_synthetic_card(
                 draw, lbl_rx + global_dx, yc + global_dy, reshape_fn(label_text), lbl_font, label_color
             )
 
-        tracking = random.randint(3, 6) if fname == "ID_Number" else 0
+        if fname == "ID_Number":
+            tracking = random.randint(2, 4)
+            slash_font = None
+            slash_y_offset = 0
+        elif fname in ("BirthDate", "Endvalidate"):
+            # Real cards space date digits wide (date_w/span ~ 0.66-0.70) and center '/' with digits
+            actual_fs = val_font.size
+            tracking = random.randint(5, 7)
+            slash_font = ImageFont.truetype(font_path, int(round(actual_fs * 0.80)))
+            slash_y_offset = 1
+        else:
+            tracking = 0
+            slash_font = None
+            slash_y_offset = 0
+
         xmin, ymin, xmax, ymax = draw_text_right_aligned(
-            ink_draw, val_rx + global_dx, yc + global_dy, reshape_fn(val_text), val_font, 255, tracking=tracking
+            ink_draw,
+            val_rx + global_dx,
+            yc + global_dy,
+            reshape_fn(val_text),
+            val_font,
+            255,
+            tracking=tracking,
+            slash_font=slash_font,
+            slash_y_offset=slash_y_offset,
         )
         field_bboxes[fname] = (xmin, ymin, xmax, ymax)
 
