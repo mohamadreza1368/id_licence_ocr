@@ -458,11 +458,11 @@ DEFAULT_TEMPLATE_PATH = os.path.join(config.BASE_DIR, "assets", "front.png")
 #   front.png span = 481 - 169 = 312 px -> id_h~23px (fs=39), med_h~21px (fs=36)
 #   (field_name, label_text, label_right_x, value_right_x, y_center, val_font_size, lbl_font_size)
 FIELD_LAYOUT = [
-    ("ID_Number",   "شماره ملی:",     950, 785, 169, 39, 24),
-    ("FirstName",   "نام:",           950, 785, 235, 36, 23),
-    ("LastName",    "نام خانوادگی:",  950, 778, 297, 36, 22),
+    ("ID_Number",   "شماره ملی:",     950, 785, 169, 40, 24),
+    ("FirstName",   "نام:",           950, 785, 235, 41, 23),
+    ("LastName",    "نام خانوادگی:",  950, 778, 297, 41, 22),
     ("BirthDate",   "تاریخ تولد:",    950, 785, 362, 36, 22),
-    ("FatherName",  "نام پدر:",       950, 780, 423, 36, 22),
+    ("FatherName",  "نام پدر:",       950, 780, 423, 41, 22),
     ("Endvalidate", "پایان اعتبار:",  950, 785, 481, 36, 21),
 ]
 
@@ -864,7 +864,7 @@ def render_synthetic_card(
 
     # Field colors matching real printed charcoal ink (never pure #000000)
     label_color = (random.randint(25, 45), random.randint(88, 118), random.randint(68, 92))
-    ink_val = random.randint(26, 48)
+    ink_val = random.randint(36, 62)
     value_color = (ink_val, ink_val + random.randint(0, 6), ink_val + random.randint(4, 10))
 
     # Very subtle alignment jitter matching real card printing tolerance
@@ -887,13 +887,14 @@ def render_synthetic_card(
             )
 
         if fname == "ID_Number":
-            tracking = random.randint(2, 4)
+            # Calibrated 1:1 to IMG_20190717_124551.jpg (218x23)
+            tracking = random.randint(3, 4)
             slash_font = None
             slash_y_offset = 0
         elif fname in ("BirthDate", "Endvalidate"):
-            # Real cards space date digits wide (date_w/span ~ 0.66-0.70) and center '/' with digits
+            # Calibrated 1:1 to IMG_20190717_124551.jpg (205x21 / 206x21) with centered '/'
             actual_fs = val_font.size
-            tracking = random.randint(5, 7)
+            tracking = random.randint(5, 6)
             slash_font = ImageFont.truetype(font_path, int(round(actual_fs * 0.80)))
             slash_y_offset = 1
         else:
