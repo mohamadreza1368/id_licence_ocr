@@ -1,6 +1,8 @@
 import os
+import re
 import sys
 import time
+import random
 import datetime
 import argparse
 import socket
@@ -22,6 +24,73 @@ import config
 from tokenizer import CTCLabelConverter
 from dataset import PersianOCRDataset, ocr_collate_fn
 from model import build_ocr_model
+
+CARD_FIELD_ORDER = ["ID_Number", "FirstName", "LastName", "BirthDate", "FatherName", "Endvalidate"]
+
+def _extract_card_and_field(img_path: str):
+    """
+    Extracts (card_id, field_name) from crop filename conventions:
+      - synth_c00012_000072_ID_Number.png -> ('c00012', 'ID_Number')
+      - real_crop_000012_ID_Number_card42.png -> ('card42', 'ID_Number')
+      - crop_000004_ID_Number.png -> (None, 'ID_Number')
+    """
+    name = os.path.splitext(os.path.basename(img_path))[0]
+    m_synth = re.match(r"^synth_(c\d+)_\d+_(.+)$", name)
+    if m_synth:
+        return m_synth.group(1), m_synth.group(2)
+
+    m_real = re.match(r"^real_crop_\d+_([A-Za-z_]+?)_(.+)$", name)
+    if m_real:
+        return m_real.group(2), m_real.group(1)
+
+    for fld in CARD_FIELD_ORDER:
+        if fld.lower() in name.lower():
+            return None, fld
+    return None, "Field"
+
+
+def print_sample_card_predictions(dataset, preds, gts, converter, title: str, fallback_count: int = 6):
+    """
+    Selects a RANDOM card from the validation dataset and prints ALL of its fields.
+    If filenames don't encode a card ID, prints `fallback_count` random samples.
+    """
+    total = min(len(preds), len(gts), len(dataset.samples))
+    if total == 0:
+        return
+
+    card_groups = {}
+    for idx in range(total):
+        img_path = dataset.samples[idx][0]
+        card_id, field_name = _extract_card_and_field(img_path)
+        if card_id is not None:
+            card_groups.setdefault(card_id, []).append((idx, field_name))
+
+    # Prefer full cards (all 6 fields), otherwise any grouped card
+    full_cards = [cid for cid, items in card_groups.items() if len(items) >= len(CARD_FIELD_ORDER)]
+    chosen_pool = full_cards if full_cards else list(card_groups.keys())
+
+    if chosen_pool:
+        chosen_cid = random.choice(chosen_pool)
+        items = card_groups[chosen_cid]
+        order_map = {f: i for i, f in enumerate(CARD_FIELD_ORDER)}
+        items.sort(key=lambda pair: order_map.get(pair[1], 99))
+
+        print(f"   {title} [Random Card: {chosen_cid} | {len(items)} fields]:")
+        for idx, field_name in items:
+            norm_gt = converter.normalize(gts[idx])
+            norm_pred = converter.normalize(preds[idx])
+            matched_tag = "[MATCH]" if norm_gt == norm_pred else "[DIFF] "
+            print(f"     {field_name:<12} {matched_tag} GT: '{norm_gt}' | Pred: '{norm_pred}'")
+    else:
+        chosen_idxs = random.sample(range(total), k=min(fallback_count, total))
+        print(f"   {title} [{len(chosen_idxs)} random samples]:")
+        for num, idx in enumerate(chosen_idxs, 1):
+            _, field_name = _extract_card_and_field(dataset.samples[idx][0])
+            norm_gt = converter.normalize(gts[idx])
+            norm_pred = converter.normalize(preds[idx])
+            matched_tag = "[MATCH]" if norm_gt == norm_pred else "[DIFF] "
+            print(f"     #{num:02d} {field_name:<12} {matched_tag} GT: '{norm_gt}' | Pred: '{norm_pred}'")
+
 
 def levenshtein_distance(s1: str, s2: str) -> int:
     """
@@ -394,12 +463,12 @@ def train(
         synth_val_info = f" | Synth Val Loss: {val_loss:.4f} | Synth Seq Acc: {seq_acc * 100:.2f}%" if should_run_synth_val else ""
         print(f"\n>> Epoch [{epoch:02d}/{epochs:02d}] Summary ({elapsed:.1f}s): Train Loss: {train_loss:.4f}{synth_val_info}")
 
-        # Show sample prediction vs ground truth for synthetic val
-        if should_run_synth_val and len(sample_preds) > 0 and (epoch % 2 == 0 or epoch == 1 or epoch == epochs):
-            print("   Sample Synthetic Outputs:")
-            for s_idx in range(min(3, len(sample_preds))):
-                matched_tag = "[MATCH]" if sample_gts[s_idx] == sample_preds[s_idx] else "[DIFF]"
-                print(f"     #{s_idx + 1} {matched_tag} GT: '{sample_gts[s_idx]}' | Pred: '{sample_preds[s_idx]}'")
+        # Show all fields of a random card from synthetic val
+        if should_run_synth_val and len(sample_preds) > 0:
+            print_sample_card_predictions(
+                val_dataset, sample_preds, sample_gts, converter,
+                title="Sample Synthetic Card Output"
+            )
 
         # MLflow regular epoch metrics logging
         if mlflow_module:
@@ -465,12 +534,10 @@ def train(
             print(f"   Real Seq Accuracy (Exact Match): {real_seq_acc * 100:.2f}% (Previous Best: {max(best_real_acc, 0.0) * 100:.2f}%)")
             print(f"   Real Character Accuracy (1-CER): {real_char_acc * 100:.2f}% (Previous Best: {max(best_real_char_acc, 0.0) * 100:.2f}%)")
             print("   " + "-" * 66)
-            print("   Real Data Predictions Inspection (نمونه مقایسه خروجی روی کارت‌های واقعی):")
-            for r_idx in range(min(5, len(real_preds))):
-                norm_gt = converter.normalize(real_gts[r_idx])
-                norm_pred = converter.normalize(real_preds[r_idx])
-                matched_tag = "[MATCH]" if norm_gt == norm_pred else "[DIFF] "
-                print(f"     #{r_idx + 1:02d} {matched_tag} GT: '{norm_gt}' | Pred: '{norm_pred}'")
+            print_sample_card_predictions(
+                real_val_dataset, real_preds, real_gts, converter,
+                title="Real Data Card Inspection (نمونه کارت واقعی تصادفی)"
+            )
             print("=" * 70)
 
             # Update saved weights strictly when real validation metric improves
