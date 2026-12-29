@@ -165,6 +165,22 @@ def _reshape_persian_pure(text: str) -> str:
 
 
 def make_text_renderer():
+    """
+    Selects the right Persian shaping/BiDi backend for the current platform:
+      - If Pillow has native 'raqm' (HarfBuzz + FriBidi, common on Linux servers),
+        DO NOT pre-reshape or reverse strings! Passing pre-reversed text into raqm
+        causes double-BiDi reversal (e.g. 'محمد' -> 'دمحم').
+      - Otherwise (e.g. Windows without libraqm), use arabic_reshaper + python-bidi
+        if installed, or fall back to the built-in pure-Python shaper.
+    """
+    try:
+        from PIL import features
+        if features.check("raqm"):
+            print("[*] Persian shaping backend: Pillow native libraqm (HarfBuzz + FriBidi) -> keeping logical order")
+            return lambda text: text
+    except Exception:
+        pass
+
     try:
         import arabic_reshaper
         from bidi.algorithm import get_display
@@ -413,9 +429,14 @@ def generate_birth_and_expiry_dates(
 def generate_card_data(
     people: Optional[List[Dict[str, str]]] = None,
     persian_digits_prob: float = 1.0,
+    person_override: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     use_fa = random.random() < persian_digits_prob
-    if people:
+    if person_override is not None:
+        first_name = person_override["first_name"]
+        last_name = person_override["last_name"]
+        father_name = person_override["father_name"]
+    elif people:
         person = random.choice(people)
         first_name = person["first_name"]
         last_name = person["last_name"]
@@ -945,10 +966,11 @@ def synthesize_dataset(
     degrade_prob: float = 0.40,
     persian_digits_prob: float = 1.0,
     include_label_in_crop: bool = True,
-    seed: int = 42,
+    seed: Optional[int] = None,
 ):
-    random.seed(seed)
-    np.random.seed(seed)
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
 
     if output_crops_dir is None:
         output_crops_dir = os.path.join(config.DATA_DIR, "synth_crops")
@@ -992,8 +1014,23 @@ def synthesize_dataset(
 
     field_meta = {item[0]: item for item in FIELD_LAYOUT}
 
+    # Shuffled deck guarantees 100% random order across the CSV with no repeats until exhausted
+    people_deck: List[Dict[str, str]] = []
+
+    def _next_person() -> Optional[Dict[str, str]]:
+        if not people:
+            return None
+        if not people_deck:
+            people_deck.extend(people)
+            random.shuffle(people_deck)
+        return people_deck.pop()
+
     for card_idx in range(num_cards):
-        field_values = generate_card_data(people, persian_digits_prob=persian_digits_prob)
+        field_values = generate_card_data(
+            people,
+            persian_digits_prob=persian_digits_prob,
+            person_override=_next_person(),
+        )
         font_path = random.choice(fonts)
         is_degraded = degrade and (random.random() < degrade_prob)
         if is_degraded:
@@ -1112,7 +1149,7 @@ if __name__ == "__main__":
     parser.add_argument("--degrade_prob", type=float, default=0.40, help="Fraction of cards with damage effects (default: 0.40 = 40%%)")
     parser.add_argument("--persian_digits_prob", type=float, default=1.0, help="Probability of using Persian digits (default: 1.0 = 100%% Persian)")
     parser.add_argument("--crop_value_only", action="store_true", help="Crop only the field value (default: include green field label + value)")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--seed", type=int, default=None, help="Optional random seed for reproducibility (default: random each run)")
     args = parser.parse_args()
 
     synthesize_dataset(
