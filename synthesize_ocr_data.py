@@ -315,89 +315,47 @@ LAST_NAME_SUFFIXES = ["", "", "", "", "پور", "زاده", "نیا", "وند", 
 PERSIAN_DIGIT_MAP = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
 
-def _read_single_column_csv(csv_path: str, preferred_headers: List[str]) -> List[str]:
+def load_people_from_csv(csv_path: Optional[str] = None) -> List[Dict[str, str]]:
     """
-    Reads names from a CSV file supporting:
-      - Named column matching preferred_headers (e.g. 'first_name', 'name', 'نام')
-      - Single-column CSV with or without a header row
+    Loads person records from a single CSV with headers:
+      id,first_name,last_name,father_name,full_name,gender
     """
-    values: List[str] = []
-    with open(csv_path, encoding="utf-8-sig") as f:
-        sample = f.read(4096)
-        f.seek(0)
-        rows = list(csv.reader(f))
-    if not rows:
-        return values
+    if not csv_path or not os.path.isfile(csv_path):
+        return []
 
-    # Detect whether the first row is a header matching any preferred column name
-    first_row_clean = [c.strip().lower() for c in rows[0]]
-    col_idx = None
-    for hdr in preferred_headers:
-        if hdr.lower() in first_row_clean:
-            col_idx = first_row_clean.index(hdr.lower())
-            break
+    records: List[Dict[str, str]] = []
+    with open(csv_path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return []
 
-    start_row = 1 if col_idx is not None else 0
-    if col_idx is None:
-        col_idx = 0
-        # Also skip obvious generic single-word headers like 'value' or 'text'
-        if first_row_clean and first_row_clean[0] in ("value", "text", "label", "name", "word", "نام"):
-            start_row = 1
+        # Normalize header names (strip whitespace / lowercase)
+        field_map = {h.strip().lower(): h for h in reader.fieldnames if h}
+        required_cols = ("first_name", "last_name", "father_name")
+        missing = [c for c in required_cols if c not in field_map]
+        if missing:
+            raise ValueError(
+                f"CSV '{csv_path}' is missing required column(s): {missing}. "
+                f"Expected headers: id,first_name,last_name,father_name,full_name,gender"
+            )
 
-    for r in rows[start_row:]:
-        if col_idx < len(r):
-            v = r[col_idx].strip()
-            if v:
-                values.append(v)
-    return list(dict.fromkeys(values))
+        for row in reader:
+            fn = (row.get(field_map["first_name"]) or "").strip()
+            ln = (row.get(field_map["last_name"]) or "").strip()
+            fa = (row.get(field_map["father_name"]) or "").strip()
+            if not (fn and ln and fa):
+                continue
+            records.append({
+                "id": (row.get(field_map["id"]) or "").strip() if "id" in field_map else "",
+                "first_name": fn,
+                "last_name": ln,
+                "father_name": fa,
+                "full_name": (row.get(field_map["full_name"]) or "").strip() if "full_name" in field_map else f"{fn} {ln}",
+                "gender": (row.get(field_map["gender"]) or "").strip() if "gender" in field_map else "",
+            })
 
-
-def load_name_pools(
-    csv_path: Optional[str] = None,
-    first_names_csv: Optional[str] = None,
-    last_names_csv: Optional[str] = None,
-    father_names_csv: Optional[str] = None,
-) -> Dict[str, List[str]]:
-    pools = {
-        "FirstName": list(MALE_FIRST_NAMES + FEMALE_FIRST_NAMES),
-        "FatherName": list(MALE_FIRST_NAMES),
-        "LastName": list(LAST_NAME_BASES),
-    }
-
-    # 1. Combined CSV fallback (e.g. Kaggle dataset CSV)
-    if csv_path and os.path.isfile(csv_path):
-        fn = _read_single_column_csv(csv_path, ["first_name", "firstname", "name", "نام"])
-        ln = _read_single_column_csv(csv_path, ["last_name", "lastname", "family", "نام خانوادگی", "نام_خانوادگی"])
-        fa = _read_single_column_csv(csv_path, ["father_name", "fathername", "father", "نام پدر", "نام_پدر"])
-        if fn:
-            pools["FirstName"] = fn
-        if ln:
-            pools["LastName"] = ln
-        if fa:
-            pools["FatherName"] = fa
-        print(f"[+] Loaded combined CSV: {csv_path}")
-
-    # 2. Separate CSV overrides (highest priority)
-    if first_names_csv and os.path.isfile(first_names_csv):
-        vals = _read_single_column_csv(first_names_csv, ["first_name", "firstname", "name", "نام"])
-        if vals:
-            pools["FirstName"] = vals
-            print(f"[+] Loaded FirstName CSV ({len(vals):,}): {first_names_csv}")
-
-    if last_names_csv and os.path.isfile(last_names_csv):
-        vals = _read_single_column_csv(last_names_csv, ["last_name", "lastname", "family", "نام خانوادگی", "نام_خانوادگی"])
-        if vals:
-            pools["LastName"] = vals
-            print(f"[+] Loaded LastName CSV  ({len(vals):,}): {last_names_csv}")
-
-    if father_names_csv and os.path.isfile(father_names_csv):
-        vals = _read_single_column_csv(father_names_csv, ["father_name", "fathername", "father", "نام پدر", "نام_پدر"])
-        if vals:
-            pools["FatherName"] = vals
-            print(f"[+] Loaded FatherName CSV({len(vals):,}): {father_names_csv}")
-
-    print(f"    Active pools -> FirstName={len(pools['FirstName'])}, LastName={len(pools['LastName'])}, FatherName={len(pools['FatherName'])}")
-    return pools
+    print(f"[+] Loaded {len(records):,} person record(s) from CSV: {csv_path}")
+    return records
 
 
 def generate_valid_national_id(use_persian_digits: bool = True) -> str:
@@ -414,29 +372,72 @@ def generate_valid_national_id(use_persian_digits: bool = True) -> str:
     return code.translate(PERSIAN_DIGIT_MAP) if use_persian_digits else code
 
 
-def generate_jalali_date(year_min: int, year_max: int, use_persian_digits: bool = True) -> str:
+def _random_jalali_tuple(year_min: int, year_max: int) -> Tuple[int, int, int]:
     year = random.randint(year_min, year_max)
     month = random.randint(1, 12)
     max_day = 31 if month <= 6 else (30 if month <= 11 else 29)
     day = random.randint(1, max_day)
+    return (year, month, day)
+
+
+def _format_jalali_date(date_tuple: Tuple[int, int, int], use_persian_digits: bool = True) -> str:
+    year, month, day = date_tuple
     date_str = f"{year:04d}/{month:02d}/{day:02d}"
     return date_str.translate(PERSIAN_DIGIT_MAP) if use_persian_digits else date_str
 
 
-def generate_card_data(pools: Dict[str, List[str]], persian_digits_prob: float = 1.0) -> Dict[str, str]:
+def generate_birth_and_expiry_dates(
+    birth_year_min: int = 1310,
+    birth_year_max: int = 1390,
+    expiry_year_min: int = 1400,
+    expiry_year_max: int = 1418,
+    use_persian_digits: bool = True,
+) -> Tuple[str, str]:
+    """
+    Generates random Jalali (BirthDate, Endvalidate) ensuring strictly:
+      Endvalidate > BirthDate
+    """
+    birth = _random_jalali_tuple(birth_year_min, birth_year_max)
+    min_exp_y = max(expiry_year_min, birth[0] + 1)
+    max_exp_y = max(expiry_year_max, min_exp_y + 10)
+    while True:
+        expiry = _random_jalali_tuple(min_exp_y, max_exp_y)
+        if expiry > birth:
+            break
+    return (
+        _format_jalali_date(birth, use_persian_digits=use_persian_digits),
+        _format_jalali_date(expiry, use_persian_digits=use_persian_digits),
+    )
+
+
+def generate_card_data(
+    people: Optional[List[Dict[str, str]]] = None,
+    persian_digits_prob: float = 1.0,
+) -> Dict[str, str]:
     use_fa = random.random() < persian_digits_prob
-    ln = random.choice(pools["LastName"])
-    if random.random() < 0.25 and len(ln) <= 7:
-        sfx = random.choice(LAST_NAME_SUFFIXES)
-        if sfx and not ln.endswith(sfx):
-            ln = ln + sfx
+    if people:
+        person = random.choice(people)
+        first_name = person["first_name"]
+        last_name = person["last_name"]
+        father_name = person["father_name"]
+    else:
+        first_name = random.choice(MALE_FIRST_NAMES + FEMALE_FIRST_NAMES)
+        ln = random.choice(LAST_NAME_BASES)
+        if random.random() < 0.25 and len(ln) <= 7:
+            sfx = random.choice(LAST_NAME_SUFFIXES)
+            if sfx and not ln.endswith(sfx):
+                ln = ln + sfx
+        last_name = ln
+        father_name = random.choice(MALE_FIRST_NAMES)
+
+    birth_date, expiry_date = generate_birth_and_expiry_dates(use_persian_digits=use_fa)
     return {
         "ID_Number": generate_valid_national_id(use_persian_digits=use_fa),
-        "FirstName": random.choice(pools["FirstName"]),
-        "LastName": ln,
-        "BirthDate": generate_jalali_date(1310, 1390, use_persian_digits=use_fa),
-        "FatherName": random.choice(pools["FatherName"]),
-        "Endvalidate": generate_jalali_date(1400, 1418, use_persian_digits=use_fa),
+        "FirstName": first_name,
+        "LastName": last_name,
+        "BirthDate": birth_date,
+        "FatherName": father_name,
+        "Endvalidate": expiry_date,
     }
 
 
@@ -939,9 +940,6 @@ def synthesize_dataset(
     fonts_dir: Optional[str] = None,
     template_path: Optional[str] = None,
     csv_path: Optional[str] = None,
-    first_names_csv: Optional[str] = None,
-    last_names_csv: Optional[str] = None,
-    father_names_csv: Optional[str] = None,
     save_cards_dir: Optional[str] = None,
     degrade: bool = True,
     degrade_prob: float = 0.40,
@@ -977,12 +975,9 @@ def synthesize_dataset(
     print("=" * 70)
     fonts = discover_fonts(fonts_dir)
     reshape_fn = make_text_renderer()
-    pools = load_name_pools(
-        csv_path=csv_path,
-        first_names_csv=first_names_csv,
-        last_names_csv=last_names_csv,
-        father_names_csv=father_names_csv,
-    )
+    people = load_people_from_csv(csv_path)
+    if not people:
+        print("[*] No CSV provided (or file not found) -> using built-in Persian name lists.")
     converter = CTCLabelConverter(config.ALL_CHARS)
 
     print(f"[*] Generating {num_cards:,} full cards -> ~{num_cards * len(FIELD_LAYOUT):,} OCR field crops")
@@ -998,7 +993,7 @@ def synthesize_dataset(
     field_meta = {item[0]: item for item in FIELD_LAYOUT}
 
     for card_idx in range(num_cards):
-        field_values = generate_card_data(pools, persian_digits_prob=persian_digits_prob)
+        field_values = generate_card_data(people, persian_digits_prob=persian_digits_prob)
         font_path = random.choice(fonts)
         is_degraded = degrade and (random.random() < degrade_prob)
         if is_degraded:
@@ -1111,10 +1106,7 @@ if __name__ == "__main__":
     parser.add_argument("--val_file", type=str, default=os.path.join("data", "synth_val.txt"), help="Output val label file")
     parser.add_argument("--fonts_dir", type=str, default=None, help="Folder containing Persian TTF/OTF fonts (e.g. IRANSans, Vazirmatn, BYekan)")
     parser.add_argument("--template", type=str, default=None, help="Optional blank Iranian National ID card template image")
-    parser.add_argument("--csv", type=str, default=None, help="Optional combined CSV path (e.g. Kaggle dataset CSV)")
-    parser.add_argument("--first_names_csv", type=str, default=None, help="Optional CSV file containing first names (نام)")
-    parser.add_argument("--last_names_csv", type=str, default=None, help="Optional CSV file containing last names (نام خانوادگی)")
-    parser.add_argument("--father_names_csv", type=str, default=None, help="Optional CSV file containing father names (نام پدر)")
+    parser.add_argument("--csv", type=str, default=None, help="CSV file with headers: id,first_name,last_name,father_name,full_name,gender")
     parser.add_argument("--save_cards_dir", type=str, default=None, help="Optional folder to save full rendered card images")
     parser.add_argument("--no_degrade", action="store_true", help="Disable damage effects (blur, scratches, cracks)")
     parser.add_argument("--degrade_prob", type=float, default=0.40, help="Fraction of cards with damage effects (default: 0.40 = 40%%)")
@@ -1132,9 +1124,6 @@ if __name__ == "__main__":
         fonts_dir=args.fonts_dir,
         template_path=args.template,
         csv_path=args.csv,
-        first_names_csv=args.first_names_csv,
-        last_names_csv=args.last_names_csv,
-        father_names_csv=args.father_names_csv,
         save_cards_dir=args.save_cards_dir,
         degrade=not args.no_degrade,
         degrade_prob=args.degrade_prob,
